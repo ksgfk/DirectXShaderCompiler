@@ -11,6 +11,7 @@ add_clang_library(ExecHLSLTests SHARED
   TableParameterHandler.cpp
   LongVectors.cpp
   LinAlgTests.cpp
+  HlslExecFeatureSupport.c
   HlslExecTestUtils.cpp
   ExecHLSLTests.rc
   )

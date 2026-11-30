@@ -831,7 +831,7 @@ TEST_F(CompilerTest, RadRayExtensionAbiAndDiscovery) {
                    abi.MetadataSchemaVersion);
   VERIFY_ARE_EQUAL(1u, abi.ToolchainMajor);
   VERIFY_ARE_EQUAL(9u, abi.ToolchainMinor);
-  const uint8_t expectedIdentity[16] = {0x14, 0x02, 0x09, 0x01, 0x72, 0x61,
+  const uint8_t expectedIdentity[16] = {0x16, 0x02, 0x09, 0x01, 0x72, 0x61,
                                         0x64, 0x72, 0x61, 0x79, 0x2d, 0x31,
                                         0x2e, 0x39, 0x2e, 0x31};
   VERIFY_IS_TRUE(std::memcmp(abi.ToolchainIdentity.Bytes, expectedIdentity,
