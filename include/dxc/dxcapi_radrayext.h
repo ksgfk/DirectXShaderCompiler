@@ -98,8 +98,10 @@ static_assert(sizeof(RadRayDxcDiagnosticView) == 24);
 
 struct IRadRayDxcResult;
 
+#ifndef __EMULATE_UUID
 CROSS_PLATFORM_UUIDOF(IRadRayDxcCompiler,
                       "3F5C7A84-1F6C-5A3E-9D8C-495F8C228031")
+#endif
 struct IRadRayDxcCompiler : public IUnknown {
   virtual HRESULT STDMETHODCALLTYPE
   GetAbiInfo(_Out_ RadRayDxcAbiInfo *info) = 0;
@@ -115,7 +117,9 @@ struct IRadRayDxcCompiler : public IUnknown {
                  _COM_Outptr_ IRadRayDxcResult **result) = 0;
 };
 
+#ifndef __EMULATE_UUID
 CROSS_PLATFORM_UUIDOF(IRadRayDxcResult, "51B1F89A-E0D8-47C2-B76F-4ED1583B8A72")
+#endif
 struct IRadRayDxcResult : public IUnknown {
   virtual HRESULT STDMETHODCALLTYPE
   GetStatus(_Out_ RadRayDxcCompileStatus *status) = 0;
@@ -137,5 +141,15 @@ struct IRadRayDxcResult : public IUnknown {
 };
 
 } // namespace radray::shader
+
+#ifdef __EMULATE_UUID
+// WinAdapter declares the UUID template in the global namespace.
+template <> inline GUID __emulated_uuidof<radray::shader::IRadRayDxcCompiler>() {
+  return radray::shader::IID_IRadRayDxcCompiler;
+}
+template <> inline GUID __emulated_uuidof<radray::shader::IRadRayDxcResult>() {
+  return radray::shader::IID_IRadRayDxcResult;
+}
+#endif
 
 #endif

@@ -84,3 +84,7 @@ set_target_properties(dxildll
   PROPERTIES
   OUTPUT_NAME "dxil"
 )
+
+if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  install(TARGETS dxildll LIBRARY DESTINATION lib COMPONENT dxildll)
+endif()

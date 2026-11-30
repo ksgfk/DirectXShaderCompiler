@@ -12,32 +12,53 @@ if (NOT TARGET RadRayDXC::Headers)
     INTERFACE_INCLUDE_DIRECTORIES "${PACKAGE_PREFIX_DIR}/include")
 endif()
 
+if ("@CMAKE_SYSTEM_NAME@" STREQUAL "Linux")
+  set(_dxc_compiler "${PACKAGE_PREFIX_DIR}/lib/libdxcompiler.so")
+  set(_dxc_validator "${PACKAGE_PREFIX_DIR}/lib/libdxil.so")
+  set(_dxc_cli "${PACKAGE_PREFIX_DIR}/bin/dxc")
+else()
+  set(_dxc_compiler "${PACKAGE_PREFIX_DIR}/bin/dxcompiler.dll")
+  set(_dxc_validator "${PACKAGE_PREFIX_DIR}/bin/dxil.dll")
+  set(_dxc_cli "${PACKAGE_PREFIX_DIR}/bin/dxc.exe")
+endif()
+
 if (NOT TARGET RadRayDXC::Compiler)
   add_library(RadRayDXC::Compiler SHARED IMPORTED)
   set_target_properties(RadRayDXC::Compiler PROPERTIES
-    IMPORTED_IMPLIB "${PACKAGE_PREFIX_DIR}/lib/dxcompiler.lib"
-    IMPORTED_LOCATION "${PACKAGE_PREFIX_DIR}/bin/dxcompiler.dll"
+    IMPORTED_LOCATION "${_dxc_compiler}"
     INTERFACE_LINK_LIBRARIES RadRayDXC::Headers)
+  if ("@CMAKE_SYSTEM_NAME@" STREQUAL "Windows")
+    set_target_properties(RadRayDXC::Compiler PROPERTIES
+      IMPORTED_IMPLIB "${PACKAGE_PREFIX_DIR}/lib/dxcompiler.lib")
+  endif()
 endif()
 
-if (EXISTS "${PACKAGE_PREFIX_DIR}/bin/dxil.dll" AND
-    EXISTS "${PACKAGE_PREFIX_DIR}/lib/dxil.lib" AND
-    NOT TARGET RadRayDXC::Validator)
-  add_library(RadRayDXC::Validator SHARED IMPORTED)
-  set_target_properties(RadRayDXC::Validator PROPERTIES
-    IMPORTED_IMPLIB "${PACKAGE_PREFIX_DIR}/lib/dxil.lib"
-    IMPORTED_LOCATION "${PACKAGE_PREFIX_DIR}/bin/dxil.dll"
-    INTERFACE_LINK_LIBRARIES RadRayDXC::Headers)
+if (EXISTS "${_dxc_validator}" AND ("@CMAKE_SYSTEM_NAME@" STREQUAL "Linux" OR
+    EXISTS "${PACKAGE_PREFIX_DIR}/lib/dxil.lib"))
+  if (NOT TARGET RadRayDXC::Validator)
+    add_library(RadRayDXC::Validator SHARED IMPORTED)
+    set_target_properties(RadRayDXC::Validator PROPERTIES
+      IMPORTED_LOCATION "${_dxc_validator}"
+      INTERFACE_LINK_LIBRARIES RadRayDXC::Headers)
+    if ("@CMAKE_SYSTEM_NAME@" STREQUAL "Windows")
+      set_target_properties(RadRayDXC::Validator PROPERTIES
+        IMPORTED_IMPLIB "${PACKAGE_PREFIX_DIR}/lib/dxil.lib")
+    endif()
+  endif()
   set(RadRayDXC_Validator_FOUND TRUE)
 endif()
 
-if (EXISTS "${PACKAGE_PREFIX_DIR}/bin/dxc.exe" AND
-    NOT TARGET RadRayDXC::CLI)
-  add_executable(RadRayDXC::CLI IMPORTED)
-  set_target_properties(RadRayDXC::CLI PROPERTIES
-    IMPORTED_LOCATION "${PACKAGE_PREFIX_DIR}/bin/dxc.exe"
-    INTERFACE_LINK_LIBRARIES RadRayDXC::Compiler)
+if (EXISTS "${_dxc_cli}")
+  if (NOT TARGET RadRayDXC::CLI)
+    add_executable(RadRayDXC::CLI IMPORTED)
+    set_target_properties(RadRayDXC::CLI PROPERTIES
+      IMPORTED_LOCATION "${_dxc_cli}"
+      INTERFACE_LINK_LIBRARIES RadRayDXC::Compiler)
+  endif()
   set(RadRayDXC_CLI_FOUND TRUE)
 endif()
 
+unset(_dxc_compiler)
+unset(_dxc_validator)
+unset(_dxc_cli)
 check_required_components(RadRayDXC)

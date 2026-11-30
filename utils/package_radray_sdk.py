@@ -7,7 +7,8 @@ SHA-256 of the archive. Optionally writes the hash back into a RadRay
 project_manifest.json Artifact entry so the RadRay fetch tooling can pin the
 local package.
 
-The archive layout mirrors the relocatable RadRayDXC CMake package:
+The Linux x64 package provides bin/dxc, lib/libdxcompiler.so and lib/libdxil.so.
+The Windows x64 package layout is:
 
   bin/dxc.exe
   bin/dxcompiler.dll
@@ -108,6 +109,33 @@ def update_manifest_hash(
     print(f"[package] warning: artifact {name} not found in manifest, hash not written")
 
 
+def stage_windows_validator(build_dir: Path, config: str, stage: Path) -> None:
+    dxil_dll = next(
+        (candidate for candidate in (
+            build_dir / "bin" / config / "dxil.dll",
+            build_dir / config / "bin" / "dxil.dll",
+        ) if candidate.is_file()),
+        None,
+    )
+    dxil_lib = next(
+        (candidate for candidate in (
+            build_dir / "lib" / config / "dxil.lib",
+            build_dir / config / "lib" / "dxil.lib",
+        ) if candidate.is_file()),
+        None,
+    )
+    if dxil_dll is None:
+        raise SystemExit(
+            f"error: dxil.dll not found under {build_dir}/bin/<config> or {build_dir}/<config>/bin"
+        )
+    if dxil_lib is None:
+        raise SystemExit(
+            f"error: dxil.lib not found under {build_dir}/lib/<config> or {build_dir}/<config>/lib"
+        )
+    shutil.copy2(dxil_dll, stage / "bin" / "dxil.dll")
+    shutil.copy2(dxil_lib, stage / "lib" / "dxil.lib")
+
+
 def main() -> int:
     repo_root = fork_root()
     parser = argparse.ArgumentParser(description=__doc__)
@@ -117,7 +145,7 @@ def main() -> int:
                         help="Build/install configuration (default Release).")
     parser.add_argument("--version", default=None,
                         help="Package version, defaults to RADRAY_DXC_PACKAGE_VERSION.")
-    parser.add_argument("--platform", default="windows", help="Host platform tag.")
+    parser.add_argument("--platform", default="linux" if sys.platform.startswith("linux") else "windows", help="Host platform tag.")
     parser.add_argument("--arch", default="x64", help="Host architecture tag.")
     parser.add_argument("--out", type=Path, default=repo_root / "package",
                         help="Output directory for the archive (default <fork>/package).")
@@ -152,35 +180,17 @@ def main() -> int:
             run(["cmake", "--install", str(build_dir), "--config", args.config,
                  "--prefix", str(stage), "--component", component])
 
-        config = args.config
-        dxil_dll = next(
-            (candidate for candidate in (
-                build_dir / "bin" / config / "dxil.dll",
-                build_dir / config / "bin" / "dxil.dll",
-            ) if candidate.is_file()),
-            None,
-        )
-        dxil_lib = next(
-            (candidate for candidate in (
-                build_dir / "lib" / config / "dxil.lib",
-                build_dir / config / "lib" / "dxil.lib",
-            ) if candidate.is_file()),
-            None,
-        )
-        if dxil_dll is None:
-            raise SystemExit(
-                f"error: dxil.dll not found under {build_dir}/bin/<config> or {build_dir}/<config>/bin"
-            )
-        if dxil_lib is None:
-            raise SystemExit(
-                f"error: dxil.lib not found under {build_dir}/lib/<config> or {build_dir}/<config>/lib"
-            )
-        shutil.copy2(dxil_dll, stage / "bin" / "dxil.dll")
-        shutil.copy2(dxil_lib, stage / "lib" / "dxil.lib")
+        if args.platform == "linux":
+            run(["cmake", "--install", str(build_dir), "--config", args.config,
+                 "--prefix", str(stage), "--component", "dxildll"])
+            binaries = ("bin/dxc", "lib/libdxcompiler.so", "lib/libdxil.so",
+                        "include/dxc/WinAdapter.h")
+        else:
+            stage_windows_validator(build_dir, args.config, stage)
+            binaries = ("bin/dxc.exe", "bin/dxcompiler.dll")
 
         for expected in (
-            stage / "bin" / "dxcompiler.dll",
-            stage / "bin" / "dxc.exe",
+            *(stage / name for name in binaries),
             stage / "include" / "dxc" / "dxcapi.h",
             stage / "include" / "dxc" / "dxcapi_radrayext.h",
             stage / "lib" / "cmake" / "RadRayDXC" / "RadRayDXCConfig.cmake",

@@ -82,6 +82,11 @@ set(SOURCES
 set (HLSL_IGNORE_SOURCES
   dxcdia.cpp
 )
+if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  list(APPEND SOURCES dxcradray.cpp)
+else()
+  list(APPEND HLSL_IGNORE_SOURCES dxcradray.cpp)
+endif()
 endif(WIN32)
 
 set(LIBRARIES

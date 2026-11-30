@@ -3,7 +3,9 @@
 // wire so the compiler-side contract can be verified without the RadRay tree.
 // Build and run through the check-radray CMake target.
 
+#ifdef _WIN32
 #include <windows.h>
+#endif
 
 #include "dxc/dxcapi_radrayext.h"
 
@@ -291,6 +293,16 @@ int main(int argc, char **argv) {
     std::printf("cannot create the RadRay DXC compiler\n");
     return 2;
   }
+
+  radray::shader::RadRayDxcAbiInfo abi{};
+  if (FAILED(compiler->GetAbiInfo(&abi)) ||
+      abi.AbiVersion != radray::shader::kRadRayDxcAbiVersion ||
+      abi.MetadataSchemaVersion != radray::shader::kRadRayDxcMetadataSchemaVersion) {
+    std::fprintf(stderr, "RadRay DXC ABI or metadata schema mismatch\n");
+    compiler->Release();
+    return 2;
+  }
+  std::printf("abi=%u metadataSchema=%u\n", abi.AbiVersion, abi.MetadataSchemaVersion);
 
   const std::string sourceName = "probe.hlsl";
   const uint8_t targets =
