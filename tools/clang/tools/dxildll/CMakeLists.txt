@@ -85,6 +85,6 @@ set_target_properties(dxildll
   OUTPUT_NAME "dxil"
 )
 
-if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
-  install(TARGETS dxildll LIBRARY DESTINATION lib COMPONENT dxildll)
+if (NOT WIN32)
+  install(TARGETS dxildll LIBRARY DESTINATION lib${LLVM_LIBDIR_SUFFIX} COMPONENT dxildll)
 endif()

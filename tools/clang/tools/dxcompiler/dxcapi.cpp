@@ -40,9 +40,7 @@ HRESULT CreateDxcOptimizer(REFIID riid, _Out_ LPVOID *ppv);
 HRESULT CreateDxcContainerBuilder(REFIID riid, _Out_ LPVOID *ppv);
 HRESULT CreateDxcLinker(REFIID riid, _Out_ LPVOID *ppv);
 HRESULT CreateDxcPdbUtils(REFIID riid, _Out_ LPVOID *ppv);
-#if defined(_WIN32) || defined(__linux__)
 HRESULT CreateRadRayDxcCompiler(REFIID riid, _Out_ LPVOID *ppv);
-#endif
 
 namespace hlsl {
 void CreateDxcContainerReflection(IDxcContainerReflection **ppResult);
@@ -77,11 +75,7 @@ static HRESULT ThreadMallocDxcCreateInstance(REFCLSID rclsid, REFIID riid,
   if (IsEqualCLSID(rclsid, CLSID_DxcCompiler)) {
     hr = CreateDxcCompiler(riid, ppv);
   } else if (IsEqualCLSID(rclsid, radray::shader::CLSID_RadRayDxcCompiler)) {
-#if defined(_WIN32) || defined(__linux__)
     hr = CreateRadRayDxcCompiler(riid, ppv);
-#else
-    hr = REGDB_E_CLASSNOTREG;
-#endif
   } else if (IsEqualCLSID(rclsid, CLSID_DxcCompilerArgs)) {
     hr = CreateDxcCompilerArgs(riid, ppv);
   } else if (IsEqualCLSID(rclsid, CLSID_DxcUtils)) {

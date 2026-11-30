@@ -90,11 +90,11 @@ struct RadRayDxcDiagnosticView {
 };
 
 static_assert(sizeof(RadRayDxcHash128) == 16);
-static_assert(sizeof(RadRayDxcBlobView) == 16);
-static_assert(sizeof(RadRayDxcIncludePathListView) == 16);
+static_assert(sizeof(RadRayDxcBlobView) == 2 * sizeof(void *));
+static_assert(sizeof(RadRayDxcIncludePathListView) == 2 * sizeof(void *));
 static_assert(sizeof(RadRayDxcAbiInfo) == 32);
-static_assert(sizeof(RadRayDxcLaneView) == 40);
-static_assert(sizeof(RadRayDxcDiagnosticView) == 24);
+static_assert(sizeof(RadRayDxcLaneView) == 5 * sizeof(void *));
+static_assert(sizeof(RadRayDxcDiagnosticView) == 3 * sizeof(void *));
 
 struct IRadRayDxcResult;
 

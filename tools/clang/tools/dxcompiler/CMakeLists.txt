@@ -49,7 +49,6 @@ set(LLVM_LINK_COMPONENTS
 if (WIN32)
 set(SOURCES
   dxcapi.cpp
-  dxcradray.cpp
   dxcassembler.cpp
   dxclibrary.cpp
   dxcompilerobj.cpp
@@ -82,11 +81,6 @@ set(SOURCES
 set (HLSL_IGNORE_SOURCES
   dxcdia.cpp
 )
-if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
-  list(APPEND SOURCES dxcradray.cpp)
-else()
-  list(APPEND HLSL_IGNORE_SOURCES dxcradray.cpp)
-endif()
 endif(WIN32)
 
 set(LIBRARIES
@@ -130,7 +124,7 @@ if (MSVC)
   find_package(DiaSDK REQUIRED) # Used for constants and declarations.
 endif (MSVC)
 
-add_clang_library(dxcompiler SHARED ${SOURCES})
+add_clang_library(dxcompiler SHARED ${SOURCES} dxcradray.cpp)
 add_dependencies(dxcompiler TablegenHLSLOptions) 
 if (MSVC)
   # No DxcEtw on non-Windows platforms.
@@ -174,7 +168,7 @@ add_custom_target(install-dxcompiler
           -DCMAKE_INSTALL_COMPONENT=dxcompiler
           -P "${CMAKE_BINARY_DIR}/cmake_install.cmake")
 
-if (WIN32 AND HLSL_INCLUDE_TESTS)
+if (HLSL_INCLUDE_TESTS)
   add_executable(radray_wire_probe
     ${LLVM_MAIN_SRC_DIR}/utils/radray_wire_probe.cpp)
   llvm_update_compile_flags(radray_wire_probe)

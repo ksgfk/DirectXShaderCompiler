@@ -85,13 +85,13 @@ if (WIN32)
 list(APPEND CLANG_TEST_DEPS
      dxc_batch ExecHLSLTests dxildll
     )
-if (HLSL_INCLUDE_TESTS)
-  list(APPEND CLANG_TEST_DEPS radray_wire_probe)
-endif()
 else()
 list(APPEND CLANG_TEST_DEPS
      dxildll
     )
+endif()
+if (HLSL_INCLUDE_TESTS)
+  list(APPEND CLANG_TEST_DEPS radray_wire_probe)
 endif()
 add_custom_target(clang-test-depends DEPENDS ${CLANG_TEST_DEPS})
 set_target_properties(clang-test-depends PROPERTIES FOLDER "Clang tests")
@@ -218,7 +218,7 @@ add_lit_testsuites(CLANG ${CMAKE_CURRENT_SOURCE_DIR}
   FOLDER "Clang tests/Suites"
 )
 
-if (WIN32 AND HLSL_INCLUDE_TESTS)
+if (HLSL_INCLUDE_TESTS)
   add_lit_target(check-radray "Running RadRay extension regression tests"
     ${CMAKE_CURRENT_SOURCE_DIR}/RadRay
     PARAMS ${CLANG_TEST_PARAMS}
