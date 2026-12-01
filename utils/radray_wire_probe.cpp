@@ -268,6 +268,7 @@ int main(int argc, char **argv) {
   if (argc < 2) {
     std::printf(
         "usage: radray_wire_probe <source.hlsl> [shaderModel] [targetMask]\n"
+        "       radray_wire_probe <module.spv> --import-compute\n"
         "  targetMask: 1 = DXIL, 2 = SPIR-V, 3 = both (default)\n");
     return 2;
   }
@@ -303,6 +304,34 @@ int main(int argc, char **argv) {
     return 2;
   }
   std::printf("abi=%u metadataSchema=%u\n", abi.AbiVersion, abi.MetadataSchemaVersion);
+
+  if (argc == 3 && std::strcmp(argv[2], "--import-compute") == 0) {
+    std::vector<uint8_t> request;
+    AppendU32(request, radray::shader::kRadRayDxcSpirvImportWireMagic);
+    AppendU16(request, radray::shader::kRadRayDxcSpirvImportWireSchemaVersion);
+    AppendU8(request, 1);
+    AppendU8(request, 0);
+    AppendU32(request, 0);
+    AppendU8(request, 2);
+    AppendBlob(request, "");
+    AppendBlob(request, source);
+    IRadRayDxcResult *result = nullptr;
+    const HRESULT hr = compiler->ImportSpirv(
+        {request.data(), static_cast<uint32_t>(request.size())}, &result);
+    compiler->Release();
+    if (FAILED(hr) || !result) return 2;
+    PrintDiagnostics(result);
+    RadRayDxcCompileStatus status{};
+    RadRayDxcLaneView lane{};
+    const bool ok = SUCCEEDED(result->GetStatus(&status)) &&
+        status == RadRayDxcCompileStatus::Success &&
+        SUCCEEDED(result->GetTargetLane(RadRayDxcTarget::SPIRV, &lane)) &&
+        lane.Bytecode.Size == source.size() &&
+        !std::memcmp(lane.Bytecode.Data, source.data(), source.size());
+    if (ok) PrintLane("SPIRV", lane);
+    result->Release();
+    return ok ? 0 : 1;
+  }
 
   const std::string sourceName = "probe.hlsl";
   const uint8_t targets =

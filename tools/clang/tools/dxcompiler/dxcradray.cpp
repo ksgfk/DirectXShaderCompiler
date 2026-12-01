@@ -57,6 +57,8 @@
 #include "clang/SPIRV/SpirvType.h"
 #endif
 
+#include "dxcradraymetadata.h"
+
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -73,7 +75,7 @@
 HRESULT CreateDxcCompiler(REFIID riid, _Out_ LPVOID *ppv);
 HRESULT CreateDxcUtils(REFIID riid, _Out_ LPVOID *ppv);
 
-namespace {
+namespace radray_dxc {
 
 using radray::shader::IRadRayDxcCompiler;
 using radray::shader::IRadRayDxcResult;
@@ -93,21 +95,11 @@ using std::wstring;
 
 // Toolchain identity gates artifact trust on the RadRay side. Bump both values
 // together whenever compiler output semantics change, then regenerate goldens.
-constexpr uint8_t kToolchainIdentity[16] = {0x16, 0x02, 0x09, 0x01, 0x72, 0x61,
+constexpr uint8_t kToolchainIdentity[16] = {0x17, 0x02, 0x09, 0x01, 0x72, 0x61,
                                             0x64, 0x72, 0x61, 0x79, 0x2d, 0x31,
                                             0x2e, 0x39, 0x2e, 0x31};
-constexpr uint64_t kMetadataToolchainIdentity = 0x0000000001090216ull;
-constexpr uint32_t kMetadataScalarNone = 0;
-constexpr uint32_t kMetadataScalarFloat = 1;
-constexpr uint32_t kMetadataScalarSint = 2;
-constexpr uint32_t kMetadataScalarUint = 3;
-constexpr uint32_t kMetadataScalarBool = 4;
-constexpr uint32_t kMetadataTypeFlagRowMajor = 0x1u;
+constexpr uint64_t kMetadataToolchainIdentity = 0x0000000001090217ull;
 constexpr uint32_t kMaxCollectionCount = 4096;
-
-struct Hash128 {
-  uint8_t Bytes[16]{};
-};
 
 bool operator==(const Hash128 &lhs, const Hash128 &rhs) noexcept {
   return std::memcmp(lhs.Bytes, rhs.Bytes, sizeof(lhs.Bytes)) == 0;
@@ -454,7 +446,6 @@ DiscoveryRequest MakeDiscoveryRequest(const CompileRequest &request) {
   return discovery;
 }
 
-enum class ShaderStage : uint8_t { Vertex = 0, Pixel = 1, Compute = 2 };
 enum class ShaderKind : uint8_t { Graphics = 0, Compute = 1 };
 
 struct KeywordGroup {
@@ -474,90 +465,12 @@ struct ContractData {
   Hash128 Hash{};
 };
 
-constexpr uint32_t kMetadataNoParent = 0xffffffffu;
-constexpr uint32_t kMetadataNoType = 0xffffffffu;
-
-// Logical resource kind. Derived from the HLSL declaration type in the AST, so
-// both lanes publish the same kind for the same declaration by construction; a
-// lane's lowered form is only used to cross-check this value.
-enum class MetadataBindingKind : uint32_t {
-  Unknown = 0,
-  CBuffer = 1,
-  TypedBuffer = 2,
-  RWTypedBuffer = 3,
-  StructuredBuffer = 4,
-  RWStructuredBuffer = 5,
-  RawBuffer = 6,
-  RWRawBuffer = 7,
-  Texture = 8,
-  RWTexture = 9,
-  Sampler = 10,
-};
-
-// Where the RootSignature policy places a declaration. Table is also the value
-// published when the source declares no policy at all.
-enum class MetadataBindingPlacement : uint32_t {
-  Table = 0,
-  RootDescriptor = 1,
-  StaticSampler = 2,
-};
-
 // Policy parameter classes, flattened from the versioned RootSignature desc.
 enum class MetadataPolicyKind : uint32_t {
   Table = 0,
   RootDescriptor = 1,
   RootConstants = 2,
   StaticSampler = 3,
-};
-
-constexpr uint32_t kMetadataNoSampler = 0xffffffffu;
-
-struct MetadataBindingFact {
-  string Name;
-  uint32_t Group{0};
-  uint32_t Binding{0};
-  uint32_t RegisterClass{0};
-  uint32_t Type{0};
-  uint32_t Count{1};
-  uint32_t StageMask{0};
-  uint32_t Flags{0};
-  uint32_t Placement{static_cast<uint32_t>(MetadataBindingPlacement::Table)};
-  // Index into MetadataFacts::Samplers. Only the SPIR-V lane fills it: a D3
-  // static sampler stays inside the serialized RootSignature carrier.
-  uint32_t SamplerIndex{kMetadataNoSampler};
-  // Lane-local root struct that owns this declaration's CPU payload.
-  uint32_t TypeIndex{kMetadataNoType};
-  // The declaration's D3 register, recorded on both lanes. It is not published
-  // on the wire; it exists so the cross-stage merge can reject a declaration
-  // whose register depends on the stage, which would make one name describe
-  // different resources on the two targets.
-  bool HasDeclarationRegister{false};
-  uint32_t DeclarationRegisterSpace{0};
-  uint32_t DeclarationRegisterNumber{0};
-  uint32_t BufferByteSize{0};
-};
-
-// Immutable sampler state in Vulkan semantics. The numeric values mirror the
-// Vulkan enums so the consumer needs no translation table; the D3 static
-// sampler state is translated here because the policy mapping is compiler
-// owned.
-struct MetadataSamplerFact {
-  uint32_t MagFilter{0};
-  uint32_t MinFilter{0};
-  uint32_t MipmapMode{0};
-  uint32_t AddressModeU{0};
-  uint32_t AddressModeV{0};
-  uint32_t AddressModeW{0};
-  float MipLodBias{0.0f};
-  uint32_t AnisotropyEnable{0};
-  float MaxAnisotropy{0.0f};
-  uint32_t CompareEnable{0};
-  uint32_t CompareOp{0};
-  float MinLod{0.0f};
-  float MaxLod{0.0f};
-  uint32_t BorderColor{0};
-  uint32_t ReductionMode{0};
-  uint32_t Flags{0};
 };
 
 bool SameSamplerFact(const MetadataSamplerFact &left,
@@ -615,61 +528,6 @@ struct MetadataFieldDeclarationFact {
   string Name;
   uint32_t ArrayDimensions{0};
   uint32_t ElementCount{1};
-};
-
-struct MetadataTypeFact {
-  string Name;
-  uint32_t ParentIndex{kMetadataNoParent};
-  uint32_t Kind{0};
-  uint32_t ElementCount{1};
-  uint32_t Offset{0};
-  uint32_t Size{0};
-  uint32_t Stride{0};
-  uint32_t Flags{0};
-  uint32_t TypeIndex{kMetadataNoType};
-  string UnderlyingType;
-  uint32_t ScalarKind{kMetadataScalarNone};
-  uint32_t RowCount{1};
-  uint32_t ColumnCount{1};
-  uint32_t ElementKind{0};
-  uint32_t ElementSize{0};
-  uint32_t MatrixStride{0};
-};
-
-struct MetadataRootConstantFact {
-  // Canonical declaration name. Push handles are built from it, so it is part
-  // of the wire payload rather than a compiler-internal label.
-  string Name;
-  uint32_t RegisterSpace{0};
-  uint32_t Register{0};
-  uint32_t Offset{0};
-  uint32_t Size{0};
-  uint32_t StageMask{0};
-  uint32_t Flags{0};
-  // Lane-local root struct for the payload, or no type for policy-only facts.
-  uint32_t TypeIndex{kMetadataNoType};
-};
-
-struct MetadataVertexInputFact {
-  string Semantic;
-  uint32_t SemanticIndex{0};
-  uint32_t Location{0};
-  uint32_t ComponentType{0};
-  uint32_t ComponentCount{0};
-  uint32_t Flags{0};
-};
-
-struct MetadataFacts {
-  vector<MetadataBindingFact> Bindings;
-  vector<MetadataTypeFact> Types;
-  vector<MetadataRootConstantFact> RootConstants;
-  vector<MetadataVertexInputFact> VertexInputs;
-  // Immutable sampler states, in RootSignature static sampler order. SPIR-V
-  // only: the DXIL lane keeps the serialized carrier as its single authority.
-  vector<MetadataSamplerFact> Samplers;
-  vector<uint8_t> SerializedRootSignature;
-  Hash128 RootSignatureHash{};
-  bool HasRootSignature{false};
 };
 
 struct Diagnostic {
@@ -1451,7 +1309,7 @@ MetadataBindingFact *AddMetadataBinding(MetadataFacts &facts, string name,
                                         uint32_t group, uint32_t binding,
                                         MetadataBindingKind kind,
                                         uint32_t count, ShaderStage stage,
-                                        uint32_t flags = 0) {
+                                        uint32_t flags) {
   if (name.empty())
     return nullptr;
   const auto found =
@@ -4912,6 +4770,80 @@ public:
     return PublishResult(output, result);
   }
 
+  HRESULT STDMETHODCALLTYPE ImportSpirv(RadRayDxcBlobView request,
+                                        IRadRayDxcResult **result) override {
+    if (!result)
+      return E_POINTER;
+    *result = nullptr;
+    if (!request.Data || !request.Size)
+      return E_INVALIDARG;
+    DxcThreadMalloc threadMalloc(m_pMalloc);
+    auto output = AllocateComObject<RadRayDxcResult>();
+    if (!output.p)
+      return E_OUTOFMEMORY;
+    output->SetAbi();
+    const auto fail = [&](string message) {
+      output->SetStatus(RadRayDxcCompileStatus::InvalidRequest);
+      output->AddDiagnostic(2130, std::move(message));
+      return PublishResult(output, result);
+    };
+#ifdef ENABLE_SPIRV_CODEGEN
+    WireReader reader(request);
+    uint32_t magic, mappingCount;
+    uint16_t version;
+    uint8_t count, reserved;
+    if (!reader.ReadU32(magic) || magic != radray::shader::kRadRayDxcSpirvImportWireMagic ||
+        !reader.ReadU16(version) || version != radray::shader::kRadRayDxcSpirvImportWireSchemaVersion ||
+        !reader.ReadU8(count) || !count || count > 2 || !reader.ReadU8(reserved) || reserved ||
+        !reader.ReadU32(mappingCount) || mappingCount > kMaxCollectionCount)
+      return fail("invalid SPIR-V import header");
+    VertexSemantics semantics;
+    for (uint32_t i = 0; i < mappingCount; ++i) {
+      uint32_t location, index;
+      string name;
+      if (!reader.ReadU32(location) || !reader.ReadU32(index) || !reader.ReadString(name) ||
+          name.empty() || name.find(char(0)) != string::npos ||
+          !semantics.emplace(location, std::make_pair(std::move(name), index)).second)
+        return fail("invalid or duplicate vertex semantic mapping");
+    }
+    ContractData contract;
+    vector<StageOutput> stages(count);
+    uint32_t mask = 0;
+    for (auto &stage : stages) {
+      uint8_t type;
+      string entry, error;
+      if (!reader.ReadU8(type) || type > 2 || (mask & (1u << type)) ||
+          !reader.ReadString(entry) || !reader.ReadBytes(stage.Bytecode))
+        return fail("invalid or duplicate SPIR-V stage");
+      auto kind = static_cast<ShaderStage>(type);
+      if (!ImportSpirvStage(stage.Bytecode, kind, entry, semantics, stage.Facts, error))
+        return fail(error.empty() ? "unsupported SPIR-V resource or payload layout" : std::move(error));
+      mask |= 1u << type;
+      contract.EntryPoints.push_back({std::move(entry), kind});
+    }
+    if (reader.Remaining() || ((mask & 4u) && mask != 4u))
+      return fail("incompatible SPIR-V stages or trailing request bytes");
+    contract.Kind = mask == 4u ? ShaderKind::Compute : ShaderKind::Graphics;
+    contract.Hash = MakeContractHash(contract);
+    vector<Diagnostic> diagnostics;
+    vector<uint8_t> metadata, bytecode;
+    if (!BuildMetadata({}, contract, RadRayDxcTarget::SPIRV, stages, diagnostics, metadata)) {
+      output->SetStatus(RadRayDxcCompileStatus::TargetFailure);
+      for (auto &d : diagnostics)
+        output->AddDiagnostic(d.Code, std::move(d.Message));
+      return PublishResult(output, result);
+    }
+    for (auto &stage : stages)
+      AppendBytes(bytecode, stage.Bytecode);
+    output->SetContract(EncodeContract(contract));
+    output->SetLane(RadRayDxcTarget::SPIRV, std::move(bytecode), std::move(metadata));
+    output->SetStatus(RadRayDxcCompileStatus::Success);
+    return PublishResult(output, result);
+#else
+    return fail("compiler built without SPIR-V support");
+#endif
+  }
+
   HRESULT STDMETHODCALLTYPE CompileVariant(
       RadRayDxcBlobView request, RadRayDxcIncludePathListView includePaths,
       IRadRayDxcResult **result) override {
@@ -5087,6 +5019,7 @@ public:
 } // namespace
 
 HRESULT CreateRadRayDxcCompiler(REFIID riid, LPVOID *ppv) {
+  using radray_dxc::RadRayDxcCompiler;
   if (ppv == nullptr)
     return E_POINTER;
   *ppv = nullptr;

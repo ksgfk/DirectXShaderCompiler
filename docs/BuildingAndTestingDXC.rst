@@ -134,12 +134,10 @@ have the following targets available:
 RadRay Extension Tests (Windows)
 -------------------------------
 
-The RadRay fork is based on upstream ``v1.9.2609`` and packages as
-``1.9.2609.radray.3``. It retains extension ABI 5 and metadata schema 9. The
-metadata toolchain identity is ``0x0000000001090215``; the 128-bit ABI identity
-also changes so artifacts and compiler caches from the July toolchain are not
-reused. Consumers must update their accepted toolchain identity and rebuild
-artifacts when adopting this package.
+The RadRay fork packages as ``1.9.2609.radray.5``. Extension ABI 6 accepts
+precompiled Vulkan 1.2 SPIR-V through ``IRadRayDxcCompiler::ImportSpirv``.
+Imported and compiled stages share the schema 10 metadata encoder and toolchain
+identity ``0x0000000001090217``. Rebuild cached artifacts when adopting it.
 
 Configure with ``HLSL_INCLUDE_TESTS=ON``, ``LLVM_INCLUDE_TESTS=ON`` and
 ``ENABLE_SPIRV_CODEGEN=ON``. The ``ClangHLSLTests`` TAEF suite includes

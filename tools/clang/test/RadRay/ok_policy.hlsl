@@ -1,7 +1,7 @@
 // RUN: %radray_probe %s 60 3 | FileCheck %s --check-prefix=CHECK
 
-// CHECK-DAG: toolchain=0x0000000001090216
-// CHECK-DAG: toolchain=0x0000000001090216
+// CHECK-DAG: toolchain=0x0000000001090217
+// CHECK-DAG: toolchain=0x0000000001090217
 // CHECK-DAG: DXIL lane
 // CHECK-DAG: schema=10 headerSize=152 total={{[0-9]+}} target=0 stageMask=0x3
 // CHECK-DAG: rootSignature=260 bytes

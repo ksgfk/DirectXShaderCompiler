@@ -25,7 +25,7 @@ inline constexpr IID IID_IRadRayDxcResult{
     0x47c2,
     {0xb7, 0x6f, 0x4e, 0xd1, 0x58, 0x3b, 0x8a, 0x72}};
 
-inline constexpr uint32_t kRadRayDxcAbiVersion = 5;
+inline constexpr uint32_t kRadRayDxcAbiVersion = 6;
 inline constexpr uint32_t kRadRayDxcLegacyMetadataSchemaVersion = 4;
 // Schema 10 uses explicit little-endian compact records
 // (entry/binding/type/push/vertex/sampler: 20/36/44/32/20/20 bytes), with
@@ -39,6 +39,13 @@ inline constexpr uint32_t kRadRayDxcDiscoveryWireMagic = 0x44524452u;
 inline constexpr uint16_t kRadRayDxcDiscoveryWireSchemaVersion = 3;
 inline constexpr uint32_t kRadRayDxcContractWireMagic = 0x54434452u;
 inline constexpr uint16_t kRadRayDxcContractWireSchemaVersion = 1;
+
+// RSPV v1: magic:u32, version:u16, stages:u8, reserved:u8, mappings:u32.
+// Each mapping contains location:u32, semanticIndex:u32 and a sized UTF-8 semantic.
+// Each stage contains stage:u8 (vertex/pixel/compute), a sized entry name (empty
+// selects the unique matching entry), and sized SPIR-V bytes. Sizes are LE u32.
+inline constexpr uint32_t kRadRayDxcSpirvImportWireMagic = 0x56505352u;
+inline constexpr uint16_t kRadRayDxcSpirvImportWireSchemaVersion = 1;
 
 enum class RadRayDxcTarget : uint32_t {
   DXIL = 0,
@@ -115,6 +122,10 @@ struct IRadRayDxcCompiler : public IUnknown {
   CompileVariant(_In_ RadRayDxcBlobView request,
                  _In_ RadRayDxcIncludePathListView includePaths,
                  _COM_Outptr_ IRadRayDxcResult **result) = 0;
+
+  virtual HRESULT STDMETHODCALLTYPE
+  ImportSpirv(_In_ RadRayDxcBlobView request,
+              _COM_Outptr_ IRadRayDxcResult **result) = 0;
 };
 
 #ifndef __EMULATE_UUID
