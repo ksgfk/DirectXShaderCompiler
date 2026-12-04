@@ -124,7 +124,12 @@ if (MSVC)
   find_package(DiaSDK REQUIRED) # Used for constants and declarations.
 endif (MSVC)
 
-add_clang_library(dxcompiler SHARED ${SOURCES})
+if (ENABLE_SPIRV_CODEGEN)
+  list(APPEND SOURCES dxcradrayimport.cpp)
+else()
+  list(APPEND HLSL_IGNORE_SOURCES dxcradrayimport.cpp)
+endif()
+add_clang_library(dxcompiler SHARED ${SOURCES} dxcradray.cpp)
 add_dependencies(dxcompiler TablegenHLSLOptions) 
 if (MSVC)
   # No DxcEtw on non-Windows platforms.
@@ -132,7 +137,10 @@ if (MSVC)
 endif()
 target_link_libraries(dxcompiler PRIVATE ${LIBRARIES})
 if (ENABLE_SPIRV_CODEGEN)
-  target_link_libraries(dxcompiler PRIVATE clangSPIRV)
+  target_link_libraries(dxcompiler PRIVATE clangSPIRV SPIRV-Tools-opt)
+  target_include_directories(dxcompiler PRIVATE
+    ${LLVM_SOURCE_DIR}/tools/clang/lib/SPIRV
+    ${DXC_SPIRV_TOOLS_DIR} ${CMAKE_BINARY_DIR}/external/SPIRV-Tools)
 endif (ENABLE_SPIRV_CODEGEN)
 if (ENABLE_METAL_CODEGEN)
   target_link_libraries(dxcompiler PRIVATE ${MetalIRConverter_LIB})
@@ -152,17 +160,26 @@ set_target_properties(dxcompiler
   DEFINE_SYMBOL _CINDEX_LIB_)
 
 if (WIN32)
-  set(install_dest RUNTIME DESTINATION bin)
+  install(TARGETS dxcompiler
+    RUNTIME DESTINATION bin COMPONENT dxcompiler
+    ARCHIVE DESTINATION lib COMPONENT dxcompiler)
 else()
-  set(install_dest LIBRARY DESTINATION lib${LLVM_LIBDIR_SUFFIX})
+  install(TARGETS dxcompiler
+    LIBRARY DESTINATION lib${LLVM_LIBDIR_SUFFIX} COMPONENT dxcompiler)
 endif()
-
-install(TARGETS dxcompiler
-  ${install_dest}
-  COMPONENT dxcompiler)
 
 add_custom_target(install-dxcompiler
   DEPENDS dxcompiler
   COMMAND "${CMAKE_COMMAND}"
           -DCMAKE_INSTALL_COMPONENT=dxcompiler
           -P "${CMAKE_BINARY_DIR}/cmake_install.cmake")
+
+if (HLSL_INCLUDE_TESTS)
+  add_executable(radray_wire_probe
+    ${LLVM_MAIN_SRC_DIR}/utils/radray_wire_probe.cpp)
+  llvm_update_compile_flags(radray_wire_probe)
+  target_link_libraries(radray_wire_probe PRIVATE dxcompiler)
+  set_output_directory(radray_wire_probe
+    ${LLVM_RUNTIME_OUTPUT_INTDIR} ${LLVM_LIBRARY_OUTPUT_INTDIR})
+  set_target_properties(radray_wire_probe PROPERTIES FOLDER "Clang tests")
+endif()

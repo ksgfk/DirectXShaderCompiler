@@ -1,0 +1,5 @@
+# Paths in the manifest are relative to CodeGenSPIRV. Keep each shader's
+# profile, entry point and target options, and compile a final module for import.
+# RUN: "%python" "%S/Inputs/check_spirv_import.py" "%dxc" "%radray_probe" "%S/../CodeGenSPIRV" "%S/Inputs/upstream-spirv-import.csv" > "%t"
+# RUN: FileCheck "%s" --input-file="%t"
+# CHECK: Imported 143 compute shaders (94 with bindings)

@@ -1078,8 +1078,8 @@ HRESULT queryTierSupport(ID3D12Device *Device, TierSupport &Support) {
     return E_INVALIDARG;
 
   linalg_abi::D3D12_FEATURE_DATA_LINEAR_ALGEBRA_SUPPORT RuntimeSupport = {};
-  const HRESULT HR = Device->CheckFeatureSupport(
-      linalg_abi::D3D12_FEATURE_LINEAR_ALGEBRA_SUPPORT, &RuntimeSupport,
+  const HRESULT HR = linalg_abi::hlslExecCheckFeatureSupport(
+      Device, linalg_abi::D3D12_FEATURE_LINEAR_ALGEBRA_SUPPORT, &RuntimeSupport,
       sizeof(RuntimeSupport));
   if (FAILED(HR)) {
     LogCommentFmt(L"Linear algebra tier query failed: 0x%08x", HR);
@@ -1123,8 +1123,8 @@ HRESULT queryMatrixConstruction(ID3D12Device *Device,
   RuntimeSupport.MatrixConstruction.ThreadGroupSize = Query.ThreadGroupSize;
   RuntimeSupport.MatrixConstruction.Shape = {Query.Shape.M, Query.Shape.N};
 
-  const HRESULT HR = Device->CheckFeatureSupport(
-      linalg_abi::D3D12_FEATURE_LINEAR_ALGEBRA_MATRIX_OPERATION_SUPPORT,
+  const HRESULT HR = linalg_abi::hlslExecCheckFeatureSupport(
+      Device, linalg_abi::D3D12_FEATURE_LINEAR_ALGEBRA_MATRIX_OPERATION_SUPPORT,
       &RuntimeSupport, sizeof(RuntimeSupport));
   if (FAILED(HR)) {
     LogCommentFmt(
@@ -1172,8 +1172,8 @@ HRESULT queryWaveMatrixMultiply(ID3D12Device *Device,
       Query.Shape.N,
   };
 
-  const HRESULT HR = Device->CheckFeatureSupport(
-      linalg_abi::D3D12_FEATURE_LINEAR_ALGEBRA_MATRIX_OPERATION_SUPPORT,
+  const HRESULT HR = linalg_abi::hlslExecCheckFeatureSupport(
+      Device, linalg_abi::D3D12_FEATURE_LINEAR_ALGEBRA_MATRIX_OPERATION_SUPPORT,
       &RuntimeSupport, sizeof(RuntimeSupport));
   if (FAILED(HR)) {
     LogCommentFmt(L"WaveMatrixMultiply query failed: wave=%u, A=%s, B=%s, "
@@ -1228,8 +1228,8 @@ queryThreadGroupMatrixMultiply(ID3D12Device *Device,
   RuntimeSupport.ThreadGroupMatrixMultiply.ThreadGroupSize =
       Query.ThreadGroupSize;
 
-  const HRESULT HR = Device->CheckFeatureSupport(
-      linalg_abi::D3D12_FEATURE_LINEAR_ALGEBRA_MATRIX_OPERATION_SUPPORT,
+  const HRESULT HR = linalg_abi::hlslExecCheckFeatureSupport(
+      Device, linalg_abi::D3D12_FEATURE_LINEAR_ALGEBRA_MATRIX_OPERATION_SUPPORT,
       &RuntimeSupport, sizeof(RuntimeSupport));
   if (FAILED(HR)) {
     LogCommentFmt(
@@ -1285,8 +1285,8 @@ queryThreadVectorMatrixMultiply(ID3D12Device *Device,
   RuntimeSupport.ThreadVectorMatrixMultiply.VectorResultType =
       static_cast<UINT>(Query.VectorResultType);
 
-  const HRESULT HR = Device->CheckFeatureSupport(
-      linalg_abi::D3D12_FEATURE_LINEAR_ALGEBRA_MATRIX_OPERATION_SUPPORT,
+  const HRESULT HR = linalg_abi::hlslExecCheckFeatureSupport(
+      Device, linalg_abi::D3D12_FEATURE_LINEAR_ALGEBRA_MATRIX_OPERATION_SUPPORT,
       &RuntimeSupport, sizeof(RuntimeSupport));
   if (FAILED(HR)) {
     LogCommentFmt(
@@ -1334,8 +1334,8 @@ HRESULT queryThreadOuterProduct(ID3D12Device *Device,
   RuntimeSupport.ThreadOuterProductSupport.ResultComponentType =
       static_cast<UINT>(Query.ResultComponentType);
 
-  const HRESULT HR = Device->CheckFeatureSupport(
-      linalg_abi::D3D12_FEATURE_LINEAR_ALGEBRA_MATRIX_OPERATION_SUPPORT,
+  const HRESULT HR = linalg_abi::hlslExecCheckFeatureSupport(
+      Device, linalg_abi::D3D12_FEATURE_LINEAR_ALGEBRA_MATRIX_OPERATION_SUPPORT,
       &RuntimeSupport, sizeof(RuntimeSupport));
   if (FAILED(HR)) {
     LogCommentFmt(
@@ -1374,8 +1374,8 @@ HRESULT queryAtomicAccumulateStore(ID3D12Device *Device,
   RuntimeSupport.AccumulateStore.ComponentType =
       static_cast<UINT>(Query.ComponentType);
 
-  const HRESULT HR = Device->CheckFeatureSupport(
-      linalg_abi::D3D12_FEATURE_LINEAR_ALGEBRA_MATRIX_OPERATION_SUPPORT,
+  const HRESULT HR = linalg_abi::hlslExecCheckFeatureSupport(
+      Device, linalg_abi::D3D12_FEATURE_LINEAR_ALGEBRA_MATRIX_OPERATION_SUPPORT,
       &RuntimeSupport, sizeof(RuntimeSupport));
   if (FAILED(HR)) {
     LogCommentFmt(L"AtomicAccumulateStore query failed: type=%s, hr=0x%08x",

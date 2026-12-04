@@ -392,7 +392,8 @@ if( MSVC )
     endif (LLVM_ENABLE_PEDANTIC)
 
     if (CLANG_CL)
-      append("-Wall -W -Wno-unused-parameter -Wwrite-strings -Wimplicit-fallthrough" CMAKE_C_FLAGS CMAKE_CXX_FLAGS)
+      # /W4 enables -Wall and -Wextra in clang-cl. A bare -Wall enables -Weverything.
+      append("-Wno-unused-parameter -Wwrite-strings -Wimplicit-fallthrough" CMAKE_C_FLAGS CMAKE_CXX_FLAGS)
       append("-Wcast-qual" CMAKE_CXX_FLAGS)
 
       # Disable unknown pragma warnings because the output is just too long with them.

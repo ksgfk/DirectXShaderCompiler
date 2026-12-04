@@ -1,0 +1,64 @@
+@PACKAGE_INIT@
+
+set(RadRayDXC_VERSION "@RADRAY_DXC_PACKAGE_VERSION@")
+set(RadRayDXC_Headers_FOUND TRUE)
+set(RadRayDXC_Compiler_FOUND TRUE)
+set(RadRayDXC_Validator_FOUND FALSE)
+set(RadRayDXC_CLI_FOUND FALSE)
+
+if (NOT TARGET RadRayDXC::Headers)
+  add_library(RadRayDXC::Headers INTERFACE IMPORTED)
+  set_target_properties(RadRayDXC::Headers PROPERTIES
+    INTERFACE_INCLUDE_DIRECTORIES "${PACKAGE_PREFIX_DIR}/include")
+endif()
+
+if ("@WIN32@")
+  set(_dxc_library_dir "${PACKAGE_PREFIX_DIR}/bin")
+else()
+  set(_dxc_library_dir "${PACKAGE_PREFIX_DIR}/lib@LLVM_LIBDIR_SUFFIX@")
+endif()
+set(_dxc_compiler "${_dxc_library_dir}/@CMAKE_SHARED_LIBRARY_PREFIX@dxcompiler@CMAKE_SHARED_LIBRARY_SUFFIX@")
+set(_dxc_validator "${_dxc_library_dir}/@CMAKE_SHARED_LIBRARY_PREFIX@dxil@CMAKE_SHARED_LIBRARY_SUFFIX@")
+set(_dxc_cli "${PACKAGE_PREFIX_DIR}/bin/dxc@CMAKE_EXECUTABLE_SUFFIX@")
+
+if (NOT TARGET RadRayDXC::Compiler)
+  add_library(RadRayDXC::Compiler SHARED IMPORTED)
+  set_target_properties(RadRayDXC::Compiler PROPERTIES
+    IMPORTED_LOCATION "${_dxc_compiler}"
+    INTERFACE_LINK_LIBRARIES RadRayDXC::Headers)
+  if ("@WIN32@")
+    set_target_properties(RadRayDXC::Compiler PROPERTIES
+      IMPORTED_IMPLIB "${PACKAGE_PREFIX_DIR}/lib/@CMAKE_IMPORT_LIBRARY_PREFIX@dxcompiler@CMAKE_IMPORT_LIBRARY_SUFFIX@")
+  endif()
+endif()
+
+if (EXISTS "${_dxc_validator}" AND (NOT "@WIN32@" OR
+    EXISTS "${PACKAGE_PREFIX_DIR}/lib/@CMAKE_IMPORT_LIBRARY_PREFIX@dxil@CMAKE_IMPORT_LIBRARY_SUFFIX@"))
+  if (NOT TARGET RadRayDXC::Validator)
+    add_library(RadRayDXC::Validator SHARED IMPORTED)
+    set_target_properties(RadRayDXC::Validator PROPERTIES
+      IMPORTED_LOCATION "${_dxc_validator}"
+      INTERFACE_LINK_LIBRARIES RadRayDXC::Headers)
+    if ("@WIN32@")
+      set_target_properties(RadRayDXC::Validator PROPERTIES
+        IMPORTED_IMPLIB "${PACKAGE_PREFIX_DIR}/lib/@CMAKE_IMPORT_LIBRARY_PREFIX@dxil@CMAKE_IMPORT_LIBRARY_SUFFIX@")
+    endif()
+  endif()
+  set(RadRayDXC_Validator_FOUND TRUE)
+endif()
+
+if (EXISTS "${_dxc_cli}")
+  if (NOT TARGET RadRayDXC::CLI)
+    add_executable(RadRayDXC::CLI IMPORTED)
+    set_target_properties(RadRayDXC::CLI PROPERTIES
+      IMPORTED_LOCATION "${_dxc_cli}"
+      INTERFACE_LINK_LIBRARIES RadRayDXC::Compiler)
+  endif()
+  set(RadRayDXC_CLI_FOUND TRUE)
+endif()
+
+unset(_dxc_library_dir)
+unset(_dxc_compiler)
+unset(_dxc_validator)
+unset(_dxc_cli)
+check_required_components(RadRayDXC)

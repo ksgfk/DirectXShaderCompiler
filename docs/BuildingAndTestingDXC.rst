@@ -131,6 +131,43 @@ have the following targets available:
 **check-clang** Runs the Clang tests after rebuilding any required out-of-date targets.
 **check-all** Runs all available tests after rebuilding any out-of-date targets.
 
+RadRay Extension Tests (Windows)
+-------------------------------
+
+The RadRay fork packages as ``1.10.2611.radray.2``. Extension ABI 6 accepts
+precompiled Vulkan 1.2 SPIR-V through ``IRadRayDxcCompiler::ImportSpirv``.
+Imported and compiled stages share the schema 10 metadata encoder and toolchain
+identity ``0x00000000010a0219``. Rebuild cached artifacts when adopting it.
+
+Set the compile policy's ``ShaderModel`` to the major and minor digits
+concatenated, such as ``69`` for SM 6.9 or ``610`` for SM 6.10. Discovery
+and stage compilation use the profiles recognized by the bundled DXC.
+For SM 6.0, discovery uses ``lib_6_1`` and the stages compile at SM 6.0.
+
+Configure with ``HLSL_INCLUDE_TESTS=ON``, ``LLVM_INCLUDE_TESTS=ON`` and
+``ENABLE_SPIRV_CODEGEN=ON``. The ``ClangHLSLTests`` TAEF suite includes
+``CompilerTest::RadRayExtensionAbiAndDiscovery``. The ``RadRay`` lit suite
+exercises both DXIL and SPIR-V metadata, root signature policies, sampler
+translation, type payloads, deterministic metadata and rejected declarations.
+The fixtures cover individual and paired targets, using the CMake-built
+``radray_wire_probe`` and FileCheck. These tests participate in ``check-clang``
+and ``check-all``; they do not require a RadRay checkout or a separate Python
+test runner.
+
+.. code-block:: sh
+
+  cmake --build build_radray --config Release --target clang-test-depends --parallel
+  cmake --build build_radray --config Release --target check-radray
+  cmake --build build_radray --config Release --target check-clang-taef
+
+``check-radray`` only runs the extension lit suite. The TAEF target runs the
+compiler unit suite, including the ABI/discovery test. Build dependencies before
+running tests. Use the package script after successful validation:
+
+.. code-block:: sh
+
+  python utils/package_radray_sdk.py --build build_radray --config Release --no-build
+
 Useful CMake Options
 --------------------
 
@@ -203,3 +240,17 @@ a driver that can execute these shaders. See the next section on how this should
 be currently set up.
 
 To see a list of additional commands available, run `hcthelp`
+
+Schema 9 type layout
+~~~~~~~~~~~~~~~~~~~
+
+Type ``Size`` is the span ending at the last accessed byte, not trailing
+allocation padding. ``ElementSize`` and ``ElementKind`` describe one array
+element, ``Stride`` is zero for non-arrays, and ``MatrixStride`` records the
+physical vector stride. CBuffer bindings carry a separate ``BufferByteSize``.
+Logical matrix dimensions and major order use HLSL conventions on both lanes.
+Real member-offset differences still reject paired compilation.
+
+On Windows, run ``python utils/radray_matrix_regression.py <radray_wire_probe.exe>``
+to exercise all float matrix dimensions 2 through 4, both major orders, and
+single values / arrays of length 1 and 2 on each target and paired targets.

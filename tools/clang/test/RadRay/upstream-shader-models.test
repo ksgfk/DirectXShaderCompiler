@@ -1,0 +1,23 @@
+# The SM 6.6 handle change must preserve the same UAV in the final DXIL.
+# RUN: %radray_probe "%S/../CodeGenDXIL/literal/fmod_const_eval.hlsl" 65 1 | FileCheck "%s" --check-prefix=UAV
+# RUN: %radray_probe "%S/../CodeGenDXIL/literal/fmod_const_eval.hlsl" 66 1 | FileCheck "%s" --check-prefix=UAV
+# RUN: %radray_probe "%S/../CodeGenDXIL/literal/fmod_const_eval.hlsl" 610 1 | FileCheck "%s" --check-prefix=UAV
+# UAV: compile status=0
+# UAV: DXIL lane:
+# UAV: results group=0 binding=0 kind=RWTypedBuffer count=1 stages=0x1
+
+# RUN: %radray_probe "%S/../CodeGenSPIRV/attribute.location.lib.hlsl" 610 3 | FileCheck "%s" --check-prefix=GRAPHICS
+# GRAPHICS: discovery status=0
+# GRAPHICS: compile status=0
+# GRAPHICS: metadata deterministic=yes
+# GRAPHICS: DXIL lane: metadata {{[0-9]+}} bytes, bytecode {{[1-9][0-9]*}} bytes
+# GRAPHICS-NEXT: schema=10 {{.*}}target=0 stageMask=0x3
+# GRAPHICS: SPIRV lane: metadata {{[0-9]+}} bytes, bytecode {{[1-9][0-9]*}} bytes
+# GRAPHICS-NEXT: schema=10 {{.*}}target=1 stageMask=0x3
+
+# Compile a final module for import. The probe also compares the returned bytecode with its input.
+# RUN: "%dxc" -T cs_6_10 -E main -spirv -fspv-target-env=vulkan1.1 "%S/../CodeGenSPIRV/sm6_10.group-wave-index.hlsl" -Fo "%t.spv"
+# RUN: %radray_probe "%t.spv" --import-compute | FileCheck "%s" --check-prefix=IMPORT
+# IMPORT: SPIRV lane:
+# IMPORT-NEXT: schema=10 {{.*}}target=1 stageMask=0x4
+# IMPORT: output group=0 binding=0 {{.*}}stages=0x4

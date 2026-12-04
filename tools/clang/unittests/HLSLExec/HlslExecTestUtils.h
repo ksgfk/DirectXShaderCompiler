@@ -82,13 +82,13 @@ constexpr D3D12_FEATURE HlslExecGroupsharedLimitsFeature =
 // Windows SDK.
 namespace linalg_abi {
 
-// D3D12_FEATURE itself ships in the released SDK; only these two enumerators of
-// it are missing, so they are mirrored as constants rather than as an
-// enumeration.
-constexpr D3D12_FEATURE D3D12_FEATURE_LINEAR_ALGEBRA_SUPPORT =
-    static_cast<D3D12_FEATURE>(77);
-constexpr D3D12_FEATURE D3D12_FEATURE_LINEAR_ALGEBRA_MATRIX_OPERATION_SUPPORT =
-    static_cast<D3D12_FEATURE>(78);
+// Keep feature IDs as integers because older SDK headers lack these enumerators.
+constexpr UINT D3D12_FEATURE_LINEAR_ALGEBRA_SUPPORT = 77;
+constexpr UINT D3D12_FEATURE_LINEAR_ALGEBRA_MATRIX_OPERATION_SUPPORT = 78;
+
+extern "C" HRESULT hlslExecCheckFeatureSupport(ID3D12Device *Device,
+                                               UINT Feature, void *Data,
+                                               UINT DataSize);
 
 enum D3D12_LINEAR_ALGEBRA_TIER {
   D3D12_LINEAR_ALGEBRA_TIER_NOT_SUPPORTED = 0,

@@ -12247,8 +12247,7 @@ struct ConvertThreadVectorMatrixMultiplyEnumeration {
   ConvertThreadVectorMatrixMultiplyEntry *ThreadVectorMatrixMultiply;
 };
 
-static constexpr D3D12_FEATURE ConvertOperationEnumerationFeature =
-    static_cast<D3D12_FEATURE>(80);
+static constexpr UINT ConvertOperationEnumerationFeature = 80;
 
 static constexpr linalg_abi::D3D12_LINEAR_ALGEBRA_DATATYPE
     ConvertMatrixInputTypes[] = {
@@ -12276,7 +12275,7 @@ static constexpr linalg_abi::D3D12_LINEAR_ALGEBRA_DATATYPE
 
 #if defined(HLSLEXEC_LINALG_HOST_API)
 static_assert(
-    static_cast<UINT>(ConvertOperationEnumerationFeature) ==
+    ConvertOperationEnumerationFeature ==
     static_cast<UINT>(D3D12_FEATURE_LINEAR_ALGEBRA_OPERATION_ENUMERATION));
 static_assert(
     sizeof(ConvertThreadVectorMatrixMultiplyEntry) ==
@@ -12327,8 +12326,8 @@ static HRESULT queryConvertDestinationEnumeration(
   Query.OperationType = static_cast<UINT>(
       linalg_abi::
           D3D12_LINEAR_ALGEBRA_OPERATION_TYPE_THREAD_VECTOR_MATRIX_MULTIPLY);
-  HRESULT HR = Device->CheckFeatureSupport(ConvertOperationEnumerationFeature,
-                                           &Query, sizeof(Query));
+  HRESULT HR = linalg_abi::hlslExecCheckFeatureSupport(
+      Device, ConvertOperationEnumerationFeature, &Query, sizeof(Query));
   if (FAILED(HR))
     return HR;
 
@@ -12336,8 +12335,8 @@ static HRESULT queryConvertDestinationEnumeration(
   if (!Entries.empty()) {
     Query.ThreadVectorMatrixMultiply = Entries.data();
     const UINT Capacity = Query.NumEntries;
-    HR = Device->CheckFeatureSupport(ConvertOperationEnumerationFeature, &Query,
-                                     sizeof(Query));
+    HR = linalg_abi::hlslExecCheckFeatureSupport(
+        Device, ConvertOperationEnumerationFeature, &Query, sizeof(Query));
     if (FAILED(HR))
       return HR;
 

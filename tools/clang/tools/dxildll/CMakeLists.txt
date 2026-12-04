@@ -84,3 +84,7 @@ set_target_properties(dxildll
   PROPERTIES
   OUTPUT_NAME "dxil"
 )
+
+if (NOT WIN32)
+  install(TARGETS dxildll LIBRARY DESTINATION lib${LLVM_LIBDIR_SUFFIX} COMPONENT dxildll)
+endif()
