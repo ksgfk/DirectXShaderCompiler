@@ -39,6 +39,7 @@ enum class MetadataBindingKind : uint32_t {
   Texture = 8,
   RWTexture = 9,
   Sampler = 10,
+  InputAttachment = 11,
 };
 
 // Where the RootSignature policy places a declaration. Table is also the value
@@ -74,6 +75,8 @@ struct MetadataBindingFact {
   uint32_t DeclarationRegisterSpace{0};
   uint32_t DeclarationRegisterNumber{0};
   uint32_t BufferByteSize{0};
+  uint32_t InputAttachmentIndex{0}, InputScalarKind{0};
+  bool MultisampledInput{false};
 };
 
 // Immutable sampler state in Vulkan semantics. The numeric values mirror the

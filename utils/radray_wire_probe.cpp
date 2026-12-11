@@ -1,5 +1,5 @@
 // Lit test driver for the RadRay DXC extension. Drives DiscoverSourceContract
-// plus CompileVariant against a source file and prints the decoded schema 10
+// plus CompileVariant against a source file and prints the decoded schema 11
 // wire so the compiler-side contract can be verified without the RadRay tree.
 // Build and run through the check-radray CMake target.
 
@@ -82,7 +82,7 @@ const char *KindName(uint32_t kind) {
       "Unknown",       "CBuffer",          "TypedBuffer",
       "RWTypedBuffer", "StructuredBuffer", "RWStructuredBuffer",
       "RawBuffer",     "RWRawBuffer",      "Texture",
-      "RWTexture",     "Sampler"};
+      "RWTexture",     "Sampler", "InputAttachment"};
   return kind < sizeof(kNames) / sizeof(kNames[0]) ? kNames[kind] : "?";
 }
 
@@ -163,7 +163,7 @@ void PrintLane(const char *label, RadRayDxcLaneView lane) {
   std::printf("\n=== %s lane: metadata %u bytes, bytecode %u bytes ===\n",
               label, lane.Metadata.Size, lane.Bytecode.Size);
   if (wire.Size < 152) {
-    std::printf("  metadata too small for a schema 10 envelope\n");
+    std::printf("  metadata too small for a schema 11 envelope\n");
     return;
   }
   std::printf("  schema=%u headerSize=%u total=%u target=%u stageMask=0x%x\n",
@@ -195,6 +195,10 @@ void PrintLane(const char *label, RadRayDxcLaneView lane) {
                 PlacementName((wire.U32(offset + 16) >> 7) & 3u),
                 static_cast<int32_t>(wire.U32(offset + 24)), 0u,
                 payload.c_str());
+    if ((wire.U32(offset + 16) & 15u) == 11u)
+      std::printf("      input=%u scalar=%s ms=%u\n", wire.U32(offset + 32),
+                  ScalarKindName((wire.U32(offset + 16) >> 9) & 7u),
+                  (wire.U32(offset + 16) >> 12) & 1u);
   }
 
   constexpr uint32_t kTypeStride = 44u;
@@ -268,7 +272,7 @@ int main(int argc, char **argv) {
   if (argc < 2) {
     std::printf(
         "usage: radray_wire_probe <source.hlsl> [shaderModel] [targetMask]\n"
-        "       radray_wire_probe <module.spv> --import-compute\n"
+        "       radray_wire_probe <module.spv> --import-compute|--import-pixel\n"
         "  targetMask: 1 = DXIL, 2 = SPIR-V, 3 = both (default)\n");
     return 2;
   }
@@ -305,14 +309,14 @@ int main(int argc, char **argv) {
   }
   std::printf("abi=%u metadataSchema=%u\n", abi.AbiVersion, abi.MetadataSchemaVersion);
 
-  if (argc == 3 && std::strcmp(argv[2], "--import-compute") == 0) {
+  if (argc == 3 && (std::strcmp(argv[2], "--import-compute") == 0 || std::strcmp(argv[2], "--import-pixel") == 0)) {
     std::vector<uint8_t> request;
     AppendU32(request, radray::shader::kRadRayDxcSpirvImportWireMagic);
     AppendU16(request, radray::shader::kRadRayDxcSpirvImportWireSchemaVersion);
     AppendU8(request, 1);
     AppendU8(request, 0);
     AppendU32(request, 0);
-    AppendU8(request, 2);
+    AppendU8(request, std::strcmp(argv[2], "--import-pixel") == 0 ? 1 : 2);
     AppendBlob(request, "");
     AppendBlob(request, source);
     IRadRayDxcResult *result = nullptr;

@@ -273,6 +273,10 @@ private:
                        Scalar(Def(Word(payload, 0))) == kMetadataScalarUint;
       kind = raw ? (readOnly ? Kind::RawBuffer : Kind::RWRawBuffer)
                  : (readOnly ? Kind::StructuredBuffer : Kind::RWStructuredBuffer);
+    } else if (type->opcode() == Op::OpTypeImage &&
+               Word(*type, 1) == static_cast<uint32_t>(spv::Dim::SubpassData)) {
+      if (stage != ShaderStage::Pixel || count != 1) return false;
+      kind = Kind::InputAttachment;
     } else if (type->opcode() == Op::OpTypeImage) {
       bool writable = Word(*type, 5) == 2;
       bool buffer = Word(*type, 1) == static_cast<uint32_t>(spv::Dim::Buffer);
@@ -286,6 +290,12 @@ private:
         !Decorated(id, Decoration::Binding, &binding)) return false;
     auto *fact = AddMetadataBinding(facts, name, group, binding, kind, count, stage);
     fact->TypeIndex = typeIndex;
+    if (kind == Kind::InputAttachment) {
+      if (!Decorated(id, Decoration::InputAttachmentIndex, &fact->InputAttachmentIndex)) return false;
+      fact->InputScalarKind = Scalar(Def(Word(*type, 0)));
+      fact->MultisampledInput = Word(*type, 4) != 0;
+      if (!fact->InputScalarKind) return false;
+    }
     if (kind == Kind::CBuffer) {
       auto size = facts.Types[typeIndex].Size;
       if (size > UINT32_MAX - 15u) return false;

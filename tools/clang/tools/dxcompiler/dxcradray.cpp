@@ -96,10 +96,10 @@ using std::wstring;
 
 // Toolchain identity gates artifact trust on the RadRay side. Bump both values
 // together whenever compiler output semantics change, then regenerate goldens.
-constexpr uint8_t kToolchainIdentity[16] = {0x19, 0x02, 0x0a, 0x01, 0x72, 0x61,
+constexpr uint8_t kToolchainIdentity[16] = {0x1a, 0x02, 0x0a, 0x01, 0x72, 0x61,
                                             0x64, 0x72, 0x61, 0x79, 0x2d, 0x31,
                                             0x2e, 0x31, 0x30, 0x00};
-constexpr uint64_t kMetadataToolchainIdentity = 0x00000000010a0219ull;
+constexpr uint64_t kMetadataToolchainIdentity = 0x00000000010a021aull;
 constexpr uint32_t kMaxCollectionCount = 4096;
 
 bool operator==(const Hash128 &lhs, const Hash128 &rhs) noexcept {
@@ -510,6 +510,7 @@ struct MetadataDeclarationFact {
   uint32_t RegisterSpace{0};
   uint32_t RegisterNumber{0};
   bool HasVkPushConstant{false};
+  uint32_t InputAttachmentIndex{UINT32_MAX};
 };
 
 // One RootSignature policy parameter, flattened to what the ADR-0051 mapping
@@ -903,6 +904,7 @@ string HlslResourceTypeName(const clang::ASTContext &context,
 // contract stay Unknown: they only become a diagnostic if the declaration turns
 // out to be live, so an unused exotic declaration is not a contract failure.
 MetadataBindingKind HlslResourceKindFromTypeName(const string &name) {
+  if (name == "SubpassInput" || name == "SubpassInputMS") return MetadataBindingKind::InputAttachment;
   if (name == "SamplerState" || name == "SamplerComparisonState")
     return MetadataBindingKind::Sampler;
   if (name == "ConstantBuffer")
@@ -985,7 +987,7 @@ bool RadRayContractAstVisitor::VisitVarDecl(clang::VarDecl *decl) {
   const clang::ASTContext &context = decl->getASTContext();
   clang::QualType type = decl->getType();
   const uint32_t count = HlslResourceArrayCount(context, type);
-  if (!hlsl::IsHLSLResourceType(type))
+  if (!hlsl::IsHLSLResourceType(type) && !decl->hasAttr<clang::VKInputAttachmentIndexAttr>())
     return true;
   _collector.RecordDeclaration(
       *decl, HlslResourceKindFromTypeName(HlslResourceTypeName(context, type)),
@@ -1217,6 +1219,7 @@ void RadRayContractCollector::RecordDeclaration(const clang::NamedDecl &decl,
   // Only observable on the SPIR-V lane, where the attribute is in the language;
   // the DXIL lane associates a push declaration through its register instead.
   fact.HasVkPushConstant = decl.hasAttr<clang::VKPushConstantAttr>();
+  if (const auto *attr = decl.getAttr<clang::VKInputAttachmentIndexAttr>()) fact.InputAttachmentIndex = attr->getIndex();
   // DXC has already assigned a register to every live resource by the time a
   // lane reports it, so the authored annotation is the only way to tell an
   // implicit assignment apart. Recorded before dead-resource removal, checked
@@ -1299,6 +1302,7 @@ uint32_t MetadataRegisterNamespace(MetadataBindingKind kind) noexcept {
   case MetadataBindingKind::TypedBuffer:
   case MetadataBindingKind::StructuredBuffer:
   case MetadataBindingKind::RawBuffer:
+  case MetadataBindingKind::InputAttachment:
   case MetadataBindingKind::Texture:
     return 1;
   case MetadataBindingKind::RWTypedBuffer:
@@ -2814,6 +2818,7 @@ uint32_t MetadataKindFamily(MetadataBindingKind kind) noexcept {
   case MetadataBindingKind::RWStructuredBuffer:
   case MetadataBindingKind::RWRawBuffer:
     return 5;
+  case MetadataBindingKind::InputAttachment: return 9;
   case MetadataBindingKind::Texture:
     return 6;
   case MetadataBindingKind::RWTexture:
@@ -2910,7 +2915,9 @@ void RadRayContractCollector::CollectSpirvAction(clang::EmitSpirvAction &action,
     // cross-check that the lowering landed in the same family.
     MetadataBindingKind lowered = MetadataBindingKind::Unknown;
     bool isBinding = variable->hasBinding();
-    if (clang::spirv::SpirvType::isSampler(valueType))
+    if (clang::spirv::SpirvType::isSubpassInput(valueType) || clang::spirv::SpirvType::isSubpassInputMS(valueType))
+      lowered = MetadataBindingKind::InputAttachment;
+    else if (clang::spirv::SpirvType::isSampler(valueType))
       lowered = MetadataBindingKind::Sampler;
     else if (clang::spirv::SpirvType::isRWTexture(valueType))
       lowered = MetadataBindingKind::RWTexture;
@@ -2989,6 +2996,17 @@ void RadRayContractCollector::CollectSpirvAction(clang::EmitSpirvAction &action,
     MetadataBindingFact *fact = AddMetadataBinding(
         _metadata, variableName, static_cast<uint32_t>(group),
         static_cast<uint32_t>(binding), bindingKind, declarationCount, _stage);
+    if (fact && lowered == MetadataBindingKind::InputAttachment) {
+      if (!declaration || declaration->InputAttachmentIndex == UINT32_MAX ||
+          declarationCount != 1 || _stage != ShaderStage::Pixel) {
+        AddDiagnostic(2119, "input attachment requires an explicit fragment-stage input index");
+        continue;
+      }
+      const auto *image = llvm::cast<clang::spirv::ImageType>(valueType);
+      fact->InputAttachmentIndex = declaration->InputAttachmentIndex;
+      fact->InputScalarKind = ScalarKindFromSpirvType(image->getSampledType());
+      fact->MultisampledInput = image->isMSImage();
+    }
     if (bindingKind == MetadataBindingKind::CBuffer) {
       const auto *structure =
           llvm::dyn_cast<clang::spirv::StructType>(valueType);
@@ -3466,6 +3484,8 @@ struct ShaderArtifactBindingRecord {
   // Lane-local owner in TypeRecords. Only CBuffer bindings may carry one.
   uint32_t TypeIndex;
   uint32_t BufferByteSize;
+  uint32_t InputAttachmentIndex, InputScalarKind;
+  bool MultisampledInput;
 };
 
 struct ShaderArtifactTypeRecord {
@@ -3578,11 +3598,14 @@ bool EncodeMetadataRecord(const ShaderArtifactBindingRecord &record,
   AppendU32(output, record.Binding);
   AppendU32(output, (uint32_t(record.Type) << 0) |
                         (uint32_t(record.StageMask) << 4) |
-                        (uint32_t(record.Placement) << 7));
+                        (uint32_t(record.Placement) << 7) |
+                        (record.InputScalarKind << 9) |
+                        (uint32_t(record.MultisampledInput) << 12));
   AppendU32(output, record.Count);
   AppendU32(output, record.SamplerIndex);
   AppendU32(output, record.TypeIndex);
-  AppendU32(output, record.BufferByteSize);
+  AppendU32(output, record.Type == static_cast<uint32_t>(MetadataBindingKind::InputAttachment)
+                        ? record.InputAttachmentIndex : record.BufferByteSize);
   return true;
 }
 uint32_t MetadataRecordSize(const ShaderArtifactTypeRecord &) { return 44; }
@@ -4032,6 +4055,9 @@ bool MergeMetadataFacts(const ContractData &contract, RadRayDxcTarget target,
           found->Placement != binding.Placement ||
           found->SamplerIndex != binding.SamplerIndex ||
           found->TypeIndex != binding.TypeIndex ||
+          found->InputAttachmentIndex != binding.InputAttachmentIndex ||
+          found->InputScalarKind != binding.InputScalarKind ||
+          found->MultisampledInput != binding.MultisampledInput ||
           found->BufferByteSize != binding.BufferByteSize ||
           found->HasDeclarationRegister != binding.HasDeclarationRegister ||
           (binding.HasDeclarationRegister &&
@@ -4348,6 +4374,9 @@ bool BuildMetadata(const CompileRequest &request, const ContractData &contract,
     record.Flags = fact.Flags;
     record.TypeIndex = fact.TypeIndex;
     record.BufferByteSize = fact.BufferByteSize;
+    record.InputAttachmentIndex = fact.InputAttachmentIndex;
+    record.InputScalarKind = fact.InputScalarKind;
+    record.MultisampledInput = fact.MultisampledInput;
     bindings.push_back(record);
   }
 

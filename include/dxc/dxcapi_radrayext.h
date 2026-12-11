@@ -32,7 +32,7 @@ inline constexpr uint32_t kRadRayDxcLegacyMetadataSchemaVersion = 4;
 // interned name ranges and canonical GPU interface hashing. Array elements,
 // matrix stride, accessed span and buffer allocation size remain explicit.
 // Earlier metadata schemas must be regenerated; the COM ABI remains unchanged.
-inline constexpr uint32_t kRadRayDxcMetadataSchemaVersion = 10;
+inline constexpr uint32_t kRadRayDxcMetadataSchemaVersion = 11;
 // The compile and discovery wire requests encode ShaderModel as the major digit
 // followed by the decimal minor, e.g. 60 for SM 6.0 and 610 for SM 6.10.
 inline constexpr uint32_t kRadRayDxcShaderWireMagic = 0x59524452u;
