@@ -11,13 +11,13 @@
 # GRAPHICS: compile status=0
 # GRAPHICS: metadata deterministic=yes
 # GRAPHICS: DXIL lane: metadata {{[0-9]+}} bytes, bytecode {{[1-9][0-9]*}} bytes
-# GRAPHICS-NEXT: schema=10 {{.*}}target=0 stageMask=0x3
+# GRAPHICS-NEXT: schema=12 {{.*}}target=0 stageMask=0x3
 # GRAPHICS: SPIRV lane: metadata {{[0-9]+}} bytes, bytecode {{[1-9][0-9]*}} bytes
-# GRAPHICS-NEXT: schema=10 {{.*}}target=1 stageMask=0x3
+# GRAPHICS-NEXT: schema=12 {{.*}}target=1 stageMask=0x3
 
 # Compile a final module for import. The probe also compares the returned bytecode with its input.
 # RUN: "%dxc" -T cs_6_10 -E main -spirv -fspv-target-env=vulkan1.1 "%S/../CodeGenSPIRV/sm6_10.group-wave-index.hlsl" -Fo "%t.spv"
 # RUN: %radray_probe "%t.spv" --import-compute | FileCheck "%s" --check-prefix=IMPORT
 # IMPORT: SPIRV lane:
-# IMPORT-NEXT: schema=10 {{.*}}target=1 stageMask=0x4
+# IMPORT-NEXT: schema=12 {{.*}}target=1 stageMask=0x4
 # IMPORT: output group=0 binding=0 {{.*}}stages=0x4

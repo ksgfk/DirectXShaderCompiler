@@ -134,10 +134,22 @@ have the following targets available:
 RadRay Extension Tests (Windows)
 -------------------------------
 
-The RadRay fork packages as ``1.10.2611.radray.2``. Extension ABI 6 accepts
-precompiled Vulkan 1.2 SPIR-V through ``IRadRayDxcCompiler::ImportSpirv``.
-Imported and compiled stages share the schema 10 metadata encoder and toolchain
-identity ``0x00000000010a0219``. Rebuild cached artifacts when adopting it.
+The RadRay SDK version is ``1.10.2611.radray.4``. The COM ABI stays at 6.
+The SDK emits metadata schema 12 exclusively, with toolchain identity
+``0x00000000010a021b``. Rebuild cached artifacts and deploy the matching
+headers, compiler, validator and probe together. See the
+`schema 12 guide <RadRayMetadata.md>`_ for request versions, multi-entry
+reflection, importing SPIR-V and running the standalone SDK example.
+
+The build compiles the standalone host tool ``radray-tblgen`` against
+LLVMTableGen. Edit ``include/dxc/RadRayMetadata.td`` to change the record
+schema. Table and kind IDs are explicit, and field list order is wire order.
+Preserve these assignments within a schema version. Run
+``cmake --build build_radray --config Release --target dxc-headers`` to
+regenerate the C++ headers and ``RadRayRecords.md`` in the build tree under
+``include/dxc``. Use both build and source include directories when consuming
+headers directly from a checkout. The packaged SDK includes the generated
+public headers and reference. The tool and compiler storage stay private.
 
 Set the compile policy's ``ShaderModel`` to the major and minor digits
 concatenated, such as ``69`` for SM 6.9 or ``610`` for SM 6.10. Discovery
@@ -146,12 +158,13 @@ For SM 6.0, discovery uses ``lib_6_1`` and the stages compile at SM 6.0.
 
 Configure with ``HLSL_INCLUDE_TESTS=ON``, ``LLVM_INCLUDE_TESTS=ON`` and
 ``ENABLE_SPIRV_CODEGEN=ON``. The ``ClangHLSLTests`` TAEF suite includes
-``CompilerTest::RadRayExtensionAbiAndDiscovery``. The ``RadRay`` lit suite
+``CompilerTest::RadRayExtensionAbiAndDiscovery`` and
+``CompilerTest::RadRaySchema12Validation``. The ``RadRay`` lit suite
 exercises both DXIL and SPIR-V metadata, root signature policies, sampler
 translation, type payloads, deterministic metadata and rejected declarations.
 The fixtures cover individual and paired targets, using the CMake-built
 ``radray_wire_probe`` and FileCheck. These tests participate in ``check-clang``
-and ``check-all``; they do not require a RadRay checkout or a separate Python
+and ``check-all``. They run without a RadRay checkout or a separate Python
 test runner.
 
 .. code-block:: sh
@@ -161,7 +174,7 @@ test runner.
   cmake --build build_radray --config Release --target check-clang-taef
 
 ``check-radray`` only runs the extension lit suite. The TAEF target runs the
-compiler unit suite, including the ABI/discovery test. Build dependencies before
+compiler unit suite, including ABI, discovery and wire tests. Build dependencies before
 running tests. Use the package script after successful validation:
 
 .. code-block:: sh

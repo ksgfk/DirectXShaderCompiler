@@ -1,27 +1,27 @@
 // RUN: %radray_probe %s 60 3 | FileCheck %s --check-prefix=CHECK
 
-// CHECK-DAG: toolchain=0x00000000010a021a
-// CHECK-DAG: toolchain=0x00000000010a021a
+// CHECK-DAG: toolchain=0x00000000010a021b
+// CHECK-DAG: toolchain=0x00000000010a021b
 // CHECK-DAG: DXIL lane
-// CHECK-DAG: schema=11 headerSize=152 total={{[0-9]+}} target=0 stageMask=0x3
-// CHECK-DAG: rootSignature=260 bytes
+// CHECK-DAG: schema=12 headerSize=128 total={{[0-9]+}} target=0 stageMask=0x3
+// CHECK-DAG: rootSignature=520 bytes
 // CHECK-DAG: Scene group=0 binding=1 kind=CBuffer count=1 stages=0x1 placement=RootDescriptor sampler=-1 flags=0x0 payload=SceneData
 // CHECK-DAG: Albedo group=0 binding=0 kind=Texture count=2 stages=0x2 placement=Table sampler=-1 flags=0x0 payload=none
 // CHECK-DAG: Points group=0 binding=2 kind=StructuredBuffer count=1 stages=0x2 placement=RootDescriptor sampler=-1 flags=0x0 payload=none
 // CHECK-DAG: Output group=0 binding=0 kind=RWStructuredBuffer count=1 stages=0x2 placement=Table sampler=-1 flags=0x0 payload=none
-// CHECK-DAG: LinearClamp group=0 binding=0 kind=Sampler count=1 stages=0x2 placement=StaticSampler sampler=-1 flags=0x0 payload=none
-// CHECK-DAG: Push space=0 register=0 offset=0 size=16 stages=0x3 flags=0x0 payload=PushData
-// CHECK-DAG: samplers (0):
+// CHECK-DAG: LinearClamp group=0 binding=0 kind=Sampler count=1 stages=0x2 placement=StaticSampler sampler=1 flags=0x0 payload=none
+// CHECK-DAG: Push space=0 register=0 offset=0 size=16 stages=0x2 flags=0x0 payload=PushData
+// CHECK-DAG: samplers (2):
 // CHECK-DAG: SPIRV lane
-// CHECK-DAG: schema=11 headerSize=152 total={{[0-9]+}} target=1 stageMask=0x3
+// CHECK-DAG: schema=12 headerSize=128 total={{[0-9]+}} target=1 stageMask=0x3
 // CHECK-DAG: rootSignature=0 bytes
 // CHECK-DAG: Scene group=0 binding=0 kind=CBuffer count=1 stages=0x1 placement=RootDescriptor sampler=-1 flags=0x0 payload=SceneData
 // CHECK-DAG: Albedo group=0 binding=1 kind=Texture count=2 stages=0x2 placement=Table sampler=-1 flags=0x0 payload=none
 // CHECK-DAG: Output group=0 binding=3 kind=RWStructuredBuffer count=1 stages=0x2 placement=Table sampler=-1 flags=0x0 payload=none
 // CHECK-DAG: Points group=0 binding=4 kind=StructuredBuffer count=1 stages=0x2 placement=RootDescriptor sampler=-1 flags=0x0 payload=none
-// CHECK-DAG: LinearClamp group=0 binding=5 kind=Sampler count=1 stages=0x2 placement=Table sampler=0 flags=0x0 payload=none
+// CHECK-DAG: LinearClamp group=0 binding=5 kind=Sampler count=1 stages=0x2 placement=Table sampler=1 flags=0x0 payload=none
 // CHECK-DAG: Push space=0 register=0 offset=0 size=16 stages=0x2 flags=0x0 payload=PushData
-// CHECK-DAG: samplers (1):
+// CHECK-DAG: samplers (2):
 // CHECK-DAG: mag=1 min=1 mip=1 addr=2/3/0 bias=0.0 aniso=0/1.0 cmp=0/3 lod=0.0..8.0 border=4 reduction=0 flags=0x0
 
 #define RS \

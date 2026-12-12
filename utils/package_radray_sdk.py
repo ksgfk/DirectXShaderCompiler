@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Build and package the forked RadRay DXC as a relocatable CMake SDK archive.
 
-Stages the distribution components (dxc, dxcompiler, dxc-headers) plus the
+Stages the distribution components (dxc, dxcompiler, dxc-headers, probe) plus the
 dxil validator binary into a prefix tree, zips the tree, and reports the
 SHA-256 of the archive. Optionally writes the hash back into a RadRay
 project_manifest.json Artifact entry so the RadRay fetch tooling can pin the
@@ -11,14 +11,22 @@ The Linux x64 package provides bin/dxc, lib/libdxcompiler.so and lib/libdxil.so.
 The Windows x64 package layout is:
 
   bin/dxc.exe
+  bin/radray_wire_probe.exe
   bin/dxcompiler.dll
   bin/dxil.dll
   lib/dxcompiler.lib
   lib/dxil.lib
   include/dxc/dxcapi.h
   include/dxc/dxcapi_radrayext.h
+  include/dxc/radray_requests.h
+  include/dxc/radray_metadata.h
+  include/dxc/radray_records.h
+  include/dxc/radray_visitors.h
   lib/cmake/RadRayDXC/RadRayDXCConfig.cmake
   lib/cmake/RadRayDXC/RadRayDXCConfigVersion.cmake
+  share/doc/RadRayDXC/RadRayMetadata.md
+  share/doc/RadRayDXC/RadRayRecords.md
+  share/RadRayDXC/sample/{CMakeLists.txt,main.cpp,compute.hlsl}
 
 Usage:
   python utils/package_radray_sdk.py
@@ -40,8 +48,8 @@ import sys
 import tempfile
 from pathlib import Path
 
-DISTRIBUTION_COMPONENTS = ("dxc", "dxcompiler", "dxc-headers")
-BUILD_TARGETS = ("dxc", "dxcompiler", "dxildll")
+DISTRIBUTION_COMPONENTS = ("dxc", "dxcompiler", "dxc-headers", "radray_wire_probe")
+BUILD_TARGETS = ("dxc", "dxcompiler", "dxildll", "radray_wire_probe")
 VERSION_RE = re.compile(r'set\(RADRAY_DXC_PACKAGE_VERSION\s+"([^"]+)"\)')
 
 
@@ -114,6 +122,7 @@ def stage_windows_validator(build_dir: Path, config: str, stage: Path) -> None:
         (candidate for candidate in (
             build_dir / "bin" / config / "dxil.dll",
             build_dir / config / "bin" / "dxil.dll",
+            build_dir / "bin" / "dxil.dll",
         ) if candidate.is_file()),
         None,
     )
@@ -121,6 +130,7 @@ def stage_windows_validator(build_dir: Path, config: str, stage: Path) -> None:
         (candidate for candidate in (
             build_dir / "lib" / config / "dxil.lib",
             build_dir / config / "lib" / "dxil.lib",
+            build_dir / "lib" / "dxil.lib",
         ) if candidate.is_file()),
         None,
     )
@@ -169,7 +179,7 @@ def main() -> int:
     archive_path = out_dir / archive_name(args.platform, args.arch, version)
 
     if not args.no_build:
-        run(["cmake", "-B", str(build_dir)])
+        run(["cmake", "-S", str(repo_root), "-B", str(build_dir)])
         run(["cmake", "--build", str(build_dir), "--config", args.config,
              "--target", *BUILD_TARGETS, "--parallel"])
 
@@ -183,17 +193,27 @@ def main() -> int:
         if args.platform == "linux":
             run(["cmake", "--install", str(build_dir), "--config", args.config,
                  "--prefix", str(stage), "--component", "dxildll"])
-            binaries = ("bin/dxc", "lib/libdxcompiler.so", "lib/libdxil.so",
+            binaries = ("bin/dxc", "bin/radray_wire_probe", "lib/libdxcompiler.so", "lib/libdxil.so",
                         "include/dxc/WinAdapter.h")
         else:
             stage_windows_validator(build_dir, args.config, stage)
-            binaries = ("bin/dxc.exe", "bin/dxcompiler.dll")
+            binaries = ("bin/dxc.exe", "bin/radray_wire_probe.exe", "bin/dxcompiler.dll",
+                        "lib/dxcompiler.lib")
 
         for expected in (
             *(stage / name for name in binaries),
             stage / "include" / "dxc" / "dxcapi.h",
             stage / "include" / "dxc" / "dxcapi_radrayext.h",
+            stage / "include" / "dxc" / "radray_metadata.h",
+            stage / "include" / "dxc" / "radray_requests.h",
+            stage / "include" / "dxc" / "radray_records.h",
+            stage / "include" / "dxc" / "radray_visitors.h",
             stage / "lib" / "cmake" / "RadRayDXC" / "RadRayDXCConfig.cmake",
+            stage / "lib" / "cmake" / "RadRayDXC" / "RadRayDXCConfigVersion.cmake",
+            stage / "share" / "doc" / "RadRayDXC" / "RadRayMetadata.md",
+            stage / "share" / "doc" / "RadRayDXC" / "RadRayRecords.md",
+            *(stage / "share" / "RadRayDXC" / "sample" / name
+              for name in ("CMakeLists.txt", "main.cpp", "compute.hlsl")),
         ):
             if not expected.exists():
                 raise SystemExit(f"error: staged package is missing {expected}")
@@ -206,6 +226,9 @@ def main() -> int:
         shutil.move(str(temp_zip), archive_path)
 
     hash_value = sha256(archive_path)
+    archive_path.with_suffix(".zip.sha256").write_text(
+        f"{hash_value}  {archive_path.name}\n", encoding="ascii"
+    )
     print(f"[package] wrote {archive_path}")
     print(f"[package] sha256 {hash_value}")
     if args.manifest:

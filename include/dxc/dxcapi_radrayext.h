@@ -1,6 +1,9 @@
 #ifndef __DXC_API_RADRAY_EXT__
 #define __DXC_API_RADRAY_EXT__
 
+#ifdef _WIN32
+#include <windows.h>
+#endif
 #include "dxc/dxcapi.h"
 
 #include <cstdint>
@@ -26,28 +29,25 @@ inline constexpr IID IID_IRadRayDxcResult{
     {0xb7, 0x6f, 0x4e, 0xd1, 0x58, 0x3b, 0x8a, 0x72}};
 
 inline constexpr uint32_t kRadRayDxcAbiVersion = 6;
-inline constexpr uint32_t kRadRayDxcLegacyMetadataSchemaVersion = 4;
-// Schema 10 uses explicit little-endian compact records
-// (entry/binding/type/push/vertex/sampler: 20/36/44/32/20/20 bytes), with
-// interned name ranges and canonical GPU interface hashing. Array elements,
-// matrix stride, accessed span and buffer allocation size remain explicit.
-// Earlier metadata schemas must be regenerated; the COM ABI remains unchanged.
-inline constexpr uint32_t kRadRayDxcMetadataSchemaVersion = 11;
+// Wire schema 12 is incompatible with earlier SDKs. COM method signatures
+// and interface IDs are unchanged. Check both ABI and schema before use.
+inline constexpr uint32_t kRadRayDxcMetadataSchemaVersion = 12;
+inline constexpr const char *kRadRayDxcSdkVersion = "1.10.2611.radray.4";
+// Wire value for the experimental -HV 202x language mode.
+inline constexpr uint32_t kRadRayDxcHlsl202x = 2029;
 // The compile and discovery wire requests encode ShaderModel as the major digit
 // followed by the decimal minor, e.g. 60 for SM 6.0 and 610 for SM 6.10.
 inline constexpr uint32_t kRadRayDxcShaderWireMagic = 0x59524452u;
-inline constexpr uint16_t kRadRayDxcShaderWireSchemaVersion = 2;
+inline constexpr uint16_t kRadRayDxcShaderWireSchemaVersion = 3;
 inline constexpr uint32_t kRadRayDxcDiscoveryWireMagic = 0x44524452u;
-inline constexpr uint16_t kRadRayDxcDiscoveryWireSchemaVersion = 3;
+inline constexpr uint16_t kRadRayDxcDiscoveryWireSchemaVersion = 4;
 inline constexpr uint32_t kRadRayDxcContractWireMagic = 0x54434452u;
-inline constexpr uint16_t kRadRayDxcContractWireSchemaVersion = 1;
+inline constexpr uint16_t kRadRayDxcContractWireSchemaVersion = 2;
 
-// RSPV v1: magic:u32, version:u16, stages:u8, reserved:u8, mappings:u32.
-// Each mapping contains location:u32, semanticIndex:u32 and a sized UTF-8 semantic.
-// Each stage contains stage:u8 (vertex/pixel/compute), a sized entry name (empty
-// selects the unique matching entry), and sized SPIR-V bytes. Sizes are LE u32.
+// Request builders and the metadata reader live in radray_requests.h and
+// radray_metadata.h. All wire integers are little-endian.
 inline constexpr uint32_t kRadRayDxcSpirvImportWireMagic = 0x56505352u;
-inline constexpr uint16_t kRadRayDxcSpirvImportWireSchemaVersion = 1;
+inline constexpr uint16_t kRadRayDxcSpirvImportWireSchemaVersion = 2;
 
 enum class RadRayDxcTarget : uint32_t {
   DXIL = 0,

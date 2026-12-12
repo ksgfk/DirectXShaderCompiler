@@ -21,8 +21,8 @@ def run(command):
 def check_import(probe, module, expected_bindings):
     # The probe checks the import status and compares the returned bytecode byte for byte.
     report = run([probe, module, "--import-compute"])
-    if not re.search(r"^  schema=10 .* target=1 stageMask=0x4$", report, re.MULTILINE):
-        raise ValueError(f"expected a schema 10 SPIR-V compute lane\n{report}")
+    if not re.search(r"^  schema=12 .* target=1 stageMask=0x4$", report, re.MULTILINE):
+        raise ValueError(f"expected a schema 12 SPIR-V compute lane\n{report}")
     match = re.search(r"^  bindings \((\d+)\):$", report, re.MULTILINE)
     actual = int(match.group(1)) if match else None
     if actual != expected_bindings:

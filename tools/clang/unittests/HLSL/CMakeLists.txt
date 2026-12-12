@@ -116,7 +116,7 @@ endif(WIN32)
 # Add includes to directly reference intrinsic tables.
 include_directories(${CLANG_BINARY_DIR}/lib/Sema)
 
-add_dependencies(ClangHLSLTests dxcompiler)
+add_dependencies(ClangHLSLTests dxcompiler RadRayMetadataGen)
 
 if (NOT CLANG_INCLUDE_TESTS)
   set_output_directory(ClangHLSLTests

@@ -2,8 +2,9 @@
 
 // CHECK: metadata deterministic=yes
 // CHECK: SPIRV lane
-// CHECK: root constants (1):
-// CHECK: Push space=0 register=0 offset=0 size=16 stages=0x3 flags=0x1 payload=PushData
+// CHECK: root constants (2):
+// CHECK: Push space=0 register=0 offset=0 size=16 stages=0x1 flags=0x1 payload=PushData
+// CHECK: Push space=0 register=0 offset=0 size=16 stages=0x2 flags=0x1 payload=PushData
 
 struct PushData { float4 Value; };
 [[vk::push_constant]] ConstantBuffer<PushData> Push : register(b0);

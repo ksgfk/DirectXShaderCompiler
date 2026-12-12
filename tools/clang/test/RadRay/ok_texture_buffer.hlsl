@@ -1,6 +1,9 @@
-// RUN: not %radray_probe %s 60 3 | FileCheck %s --check-prefix=CHECK
+// RUN: %radray_probe %s 60 3 | FileCheck %s --check-prefix=CHECK
 
-// CHECK-DAG: [2118] resource 'Tb' has a declaration type outside the RadRay shader contract
+// CHECK: DXIL lane
+// CHECK: Tb group=0 binding=0 kind=TextureBuffer
+// CHECK: SPIRV lane
+// CHECK: Tb group=0 binding=0 kind=TextureBuffer
 
 struct SceneData { float4 Color; };
 [[vk::binding(0, 0)]] TextureBuffer<SceneData> Tb : register(t0);

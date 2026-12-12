@@ -2439,9 +2439,9 @@ bool DeclResultIdMapper::finalizeStageIOLocationsForASingleEntryPoint(
   return assignLocations(vars, nextLocs, &stageVariableLocationInfo);
 }
 
-llvm::DenseMap<const SpirvFunction *, SmallVector<StageVar, 8>>
+llvm::MapVector<const SpirvFunction *, SmallVector<StageVar, 8>>
 DeclResultIdMapper::getStageVarsPerFunction() {
-  llvm::DenseMap<const SpirvFunction *, SmallVector<StageVar, 8>> result;
+  llvm::MapVector<const SpirvFunction *, SmallVector<StageVar, 8>> result;
   for (const auto &var : stageVars) {
     result[var.getEntryPoint()].push_back(var);
   }
@@ -2455,7 +2455,7 @@ bool DeclResultIdMapper::finalizeStageIOLocations(bool forInput) {
   auto stageVarPerFunction = getStageVarsPerFunction();
   for (const auto &functionStageVars : stageVarPerFunction) {
     if (!finalizeStageIOLocationsForASingleEntryPoint(
-            forInput, functionStageVars.getSecond())) {
+            forInput, functionStageVars.second)) {
       return false;
     }
   }

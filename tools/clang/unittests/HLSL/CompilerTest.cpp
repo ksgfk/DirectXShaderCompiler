@@ -30,7 +30,7 @@
 #include "dxc/Support/WinIncludes.h"
 #include "dxc/Support/D3DReflection.h"
 #include "dxc/dxcapi.h"
-#include "dxc/dxcapi_radrayext.h"
+#include "dxc/radray_requests.h"
 #ifdef _WIN32
 #include "dxc/dxcpix.h"
 #include <atlfile.h>
@@ -122,7 +122,11 @@ float4 VSMain(float3 position : POSITION) : SV_Position {
   bytes.push_back(0u);        // WarningPolicy::Default.
   AppendRadRayU32(bytes, 0u); // Vulkan 1.2.
   AppendRadRayU32(bytes, 2021u);
-  AppendRadRayU32(bytes, 0u); // Reserved.
+  bytes.push_back(0); // Strict.
+  bytes.push_back(0); // 16-bit types disabled.
+  bytes.push_back(0xff); // Discover all shader entries.
+  bytes.push_back(0); // Reserved.
+  AppendRadRayString(bytes, "");
   AppendRadRayU32(bytes, 1u);
   AppendRadRayString(bytes, "RADRAY_TEST_DEFINE");
   AppendRadRayString(bytes, "1");
@@ -203,6 +207,8 @@ public:
   TEST_METHOD(CompileWhenDefinesThenApplied)
   TEST_METHOD(CompileWhenDefinesManyThenApplied)
   TEST_METHOD(RadRayExtensionAbiAndDiscovery)
+  TEST_METHOD(RadRaySchema12RecordLayout)
+  TEST_METHOD(RadRaySchema12Validation)
   TEST_METHOD(CompileWhenEmptyThenFails)
   TEST_METHOD(CompileWhenIncorrectThenFails)
   TEST_METHOD(CompileWhenWorksThenDisassembleWorks)
@@ -831,7 +837,7 @@ TEST_F(CompilerTest, RadRayExtensionAbiAndDiscovery) {
                    abi.MetadataSchemaVersion);
   VERIFY_ARE_EQUAL(1u, abi.ToolchainMajor);
   VERIFY_ARE_EQUAL(10u, abi.ToolchainMinor);
-  const uint8_t expectedIdentity[16] = {0x19, 0x02, 0x0a, 0x01, 0x72, 0x61,
+  const uint8_t expectedIdentity[16] = {0x1b, 0x02, 0x0a, 0x01, 0x72, 0x61,
                                         0x64, 0x72, 0x61, 0x79, 0x2d, 0x31,
                                         0x2e, 0x31, 0x30, 0x00};
   VERIFY_IS_TRUE(std::memcmp(abi.ToolchainIdentity.Bytes, expectedIdentity,
@@ -853,6 +859,166 @@ TEST_F(CompilerTest, RadRayExtensionAbiAndDiscovery) {
   VERIFY_SUCCEEDED(result->GetContractBlob(&contract));
   VERIFY_IS_NOT_NULL(contract.Data);
   VERIFY_IS_GREATER_THAN(contract.Size, 0u);
+}
+
+TEST_F(CompilerTest, RadRaySchema12RecordLayout) {
+  namespace md = radray::shader::metadata;
+  // Pin the public record layout independently of the encoder and reader.
+  // A lockstep change to both would otherwise pass every round-trip test.
+  uint64_t hash = 14695981039346656037ull;
+  const auto add = [&](uint32_t word) {
+    hash = (hash ^ word) * 1099511628211ull;
+  };
+  const auto name = [&](const char *text) {
+    while (*text)
+      add(uint8_t(*text++));
+    add(0);
+  };
+  md::VisitTables([&](auto row) {
+    add(uint32_t(row.Table));
+    name(row.TableName);
+    add(sizeof(row));
+    md::VisitFields(
+        row, [&](md::FieldKind kind, const char *key, const auto &value) {
+          name(key);
+          add(uint32_t(kind));
+          add(uint32_t(md::ReferencedTable(kind)));
+          const auto *field = reinterpret_cast<const uint8_t *>(&value);
+          add(uint32_t(field - reinterpret_cast<const uint8_t *>(&row)));
+          for (size_t i = 0; i < sizeof(value); i += 4) {
+            uint32_t word;
+            std::memcpy(&word, field + i, sizeof(word));
+            add(word);
+          }
+        });
+  });
+  // Obtained from the original schema 12 SDK before TableGen migration.
+  VERIFY_ARE_EQUAL(uint64_t(0xb2f89a2e6086855aull), hash);
+}
+
+TEST_F(CompilerTest, RadRaySchema12Validation) {
+  using namespace radray::shader;
+  namespace md = radray::shader::metadata;
+  CComPtr<IRadRayDxcCompiler> compiler;
+  VERIFY_SUCCEEDED(
+      DxcCreateInstance(CLSID_RadRayDxcCompiler, IID_PPV_ARGS(&compiler)));
+  const auto view = [](const vector<uint8_t> &bytes) -> RadRayDxcBlobView {
+    return {bytes.data(), uint32_t(bytes.size())};
+  };
+
+  RadRaySourceRequest request;
+  request.Targets = 1;
+  request.SourceName = "schema12.hlsl";
+  request.Source = R"(
+    Texture2D<float4> T : register(t1);
+    [shader("vertex")] float4 vert(float4 p : POSITION) : SV_Position {
+      return p;
+    }
+    [shader("pixel")] float4 frag(float4 p : SV_Position) : SV_Target {
+      return T.Load(int3(p.xy, 0));
+    }
+  )";
+  const auto status = [&](const vector<uint8_t> &bytes,
+                          RadRayDxcCompileStatus expected) {
+    CComPtr<IRadRayDxcResult> result;
+    VERIFY_SUCCEEDED(compiler->CompileVariant(view(bytes), {}, &result));
+    RadRayDxcCompileStatus actual{};
+    VERIFY_SUCCEEDED(result->GetStatus(&actual));
+    VERIFY_ARE_EQUAL(expected, actual);
+    RadRayDxcLaneView lane{};
+    VERIFY_FAILED(result->GetTargetLane(RadRayDxcTarget::DXIL, &lane));
+  };
+  auto bytes = request.Compile();
+  --bytes[4];
+  status(bytes, RadRayDxcCompileStatus::InvalidRequest);
+  bytes = request.Compile();
+  bytes.push_back(0);
+  status(bytes, RadRayDxcCompileStatus::InvalidRequest);
+  request.ExpectedContract.Bytes[0] = 1;
+  status(request.Compile(), RadRayDxcCompileStatus::ContractMismatch);
+  request.ExpectedContract = {};
+  request.Stage = md::Stage::Compute;
+  status(request.Compile(), RadRayDxcCompileStatus::InvalidRequest);
+  request.Stage = md::Stage::All;
+
+  CComPtr<IRadRayDxcResult> result;
+  VERIFY_SUCCEEDED(
+      compiler->CompileVariant(view(request.Compile()), {}, &result));
+  RadRayDxcLaneView lane{};
+  VERIFY_SUCCEEDED(result->GetTargetLane(RadRayDxcTarget::DXIL, &lane));
+  RadRayDxcBlobView contractBytes{};
+  VERIFY_SUCCEEDED(result->GetContractBlob(&contractBytes));
+  RadRaySourceContract contract;
+  VERIFY_IS_TRUE(contract.Open(contractBytes));
+  VERIFY_ARE_EQUAL(size_t(2), contract.Entries.size());
+  --contractBytes.Size;
+  VERIFY_IS_FALSE(contract.Open(contractBytes));
+  VERIFY_IS_TRUE(contract.Entries.empty());
+
+  md::Reader reader;
+  VERIFY_IS_TRUE(reader.Open(lane.Metadata));
+  VERIFY_IS_TRUE(reader.VerifyDigests());
+  VERIFY_ARE_EQUAL(2u, reader.Count<md::Module>());
+  VERIFY_ARE_EQUAL(1u, reader.Count<md::Use>());
+  md::Use use;
+  VERIFY_IS_TRUE(reader.Get(0, use));
+  VERIFY_IS_FALSE(reader.Get(1, use));
+  VERIFY_ARE_EQUAL(1u, use.ModuleIndex);
+  uint32_t word;
+  VERIFY_IS_FALSE(reader.Word({md::Unknown, 2}, 1, word));
+  VERIFY_IS_TRUE(reader.String({1, md::Unknown}).empty());
+  VERIFY_IS_TRUE(reader.Bytes({md::Unknown, 1}).Data == nullptr);
+
+  const auto *data = lane.Metadata.Data;
+  const auto directory = [](md::Section s) {
+    return md::HeaderSize + md::DirectoryStride * uint32_t(s);
+  };
+  const auto table = [&](md::Section s) {
+    return md::ReadU32(data + directory(s) + 4);
+  };
+  const auto corrupt = [&](size_t offset, uint32_t value) {
+    bytes.assign(data, data + lane.Metadata.Size);
+    for (unsigned i = 0; i < 4; ++i)
+      bytes[offset + i] = uint8_t(value >> (i * 8));
+    VERIFY_IS_FALSE(reader.Open(view(bytes)));
+    VERIFY_ARE_EQUAL(0u, reader.Count<md::Module>());
+    VERIFY_IS_FALSE(reader.VerifyDigests());
+  };
+  corrupt(4, md::HeaderSize << 16 | 11);
+  corrupt(8, lane.Metadata.Size - 1);
+  corrupt(16, 0);
+  corrupt(directory(md::Section::Entry) + 8, 1);
+  corrupt(directory(md::Section::Bytes) + 12, md::Unknown);
+  corrupt(table(md::Section::Module) + offsetof(md::Module, BytecodeOffset), 1);
+  corrupt(table(md::Section::Entry) + offsetof(md::Entry, Stage), 256);
+  corrupt(table(md::Section::Binding) + offsetof(md::Binding, Name),
+          md::Unknown);
+  // A valid index in the wrong module must fail, as must missing references.
+  corrupt(table(md::Section::Use) + offsetof(md::Use, EntryIndex), 0);
+  corrupt(table(md::Section::Use) + offsetof(md::Use, EntryIndex), md::Unknown);
+  corrupt(table(md::Section::Use) + offsetof(md::Use, BindingIndex),
+          md::Unknown);
+
+  // Structural checks are deliberately independent of cache integrity checks.
+  for (size_t offset : {size_t(40), size_t(lane.Metadata.Size - 1)}) {
+    bytes.assign(data, data + lane.Metadata.Size);
+    bytes[offset] ^= 1;
+    VERIFY_IS_TRUE(reader.Open(view(bytes)));
+    VERIFY_IS_FALSE(reader.VerifyDigests());
+  }
+  bytes = request.Discovery();
+  --bytes[4];
+  CComPtr<IRadRayDxcResult> invalid;
+  VERIFY_SUCCEEDED(compiler->DiscoverSourceContract(view(bytes), {}, &invalid));
+  RadRayDxcCompileStatus actual{};
+  VERIFY_SUCCEEDED(invalid->GetStatus(&actual));
+  VERIFY_ARE_EQUAL(RadRayDxcCompileStatus::InvalidRequest, actual);
+  invalid.Release();
+  bytes = RadRaySpirvRequest{}.Import();
+  --bytes[4];
+  VERIFY_SUCCEEDED(compiler->ImportSpirv(view(bytes), &invalid));
+  VERIFY_SUCCEEDED(invalid->GetStatus(&actual));
+  VERIFY_ARE_EQUAL(RadRayDxcCompileStatus::InvalidRequest, actual);
 }
 
 TEST_F(CompilerTest, CompileWhenDefinesThenApplied) {

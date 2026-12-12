@@ -26,7 +26,7 @@ endif()
 project(LLVM)
 
 include(CMakePackageConfigHelpers)
-set(RADRAY_DXC_PACKAGE_VERSION "1.10.2611.radray.3")
+set(RADRAY_DXC_PACKAGE_VERSION "1.10.2611.radray.4")
 configure_package_config_file(
   ${CMAKE_SOURCE_DIR}/cmake/RadRayDXCConfig.cmake.in
   ${CMAKE_BINARY_DIR}/RadRayDXCConfig.cmake
@@ -41,6 +41,11 @@ install(FILES
   ${CMAKE_BINARY_DIR}/RadRayDXCConfigVersion.cmake
   DESTINATION lib/cmake/RadRayDXC
   COMPONENT dxc-headers)
+install(FILES ${CMAKE_SOURCE_DIR}/docs/RadRayMetadata.md
+  DESTINATION share/doc/RadRayDXC COMPONENT dxc-headers)
+install(DIRECTORY ${CMAKE_SOURCE_DIR}/utils/radray_sdk_sample/
+  DESTINATION share/RadRayDXC/sample COMPONENT dxc-headers
+  FILES_MATCHING PATTERN "CMakeLists.txt" PATTERN "*.cpp" PATTERN "*.hlsl")
 
 # The following only works with the Ninja generator in CMake >= 3.0.
 set(LLVM_PARALLEL_COMPILE_JOBS "" CACHE STRING
@@ -687,6 +692,7 @@ add_subdirectory(lib/MSSupport) # HLSL Change
 add_subdirectory(lib/TableGen)
 
 add_subdirectory(utils/TableGen)
+add_subdirectory(utils/RadRayTableGen)
 
 add_subdirectory(include/llvm)
 # HLSL - Change Start
@@ -824,7 +830,7 @@ endif()
 include(CoverageReport)
 
 # HLSL Change begin - Set default distribution value.
-set(LLVM_DISTRIBUTION_COMPONENTS "dxc;dxcompiler;dxc-headers" CACHE STRING "")
+set(LLVM_DISTRIBUTION_COMPONENTS "dxc;dxcompiler;dxc-headers;radray_wire_probe" CACHE STRING "")
 # HLSL Change end - Set default distribution value.
 
 # This must be at the end of the LLVM root CMakeLists file because it must run

@@ -45,6 +45,7 @@
 #include "dxc/DxilContainer/DxilContainer.h"
 #include "dxc/DxilRootSignature/DxilRootSignature.h"
 #include "llvm/ADT/SmallString.h"
+#include "llvm/IR/DataLayout.h"
 #include "llvm/IR/DerivedTypes.h"
 #include "llvm/IR/Module.h"
 #include "llvm/Support/Casting.h"
@@ -67,6 +68,7 @@
 #include <cstring>
 #include <limits>
 #include <map>
+#include <set>
 #include <string>
 #include <string_view>
 #include <tuple>
@@ -96,10 +98,9 @@ using std::wstring;
 
 // Toolchain identity gates artifact trust on the RadRay side. Bump both values
 // together whenever compiler output semantics change, then regenerate goldens.
-constexpr uint8_t kToolchainIdentity[16] = {0x1a, 0x02, 0x0a, 0x01, 0x72, 0x61,
+constexpr uint8_t kToolchainIdentity[16] = {0x1b, 0x02, 0x0a, 0x01, 0x72, 0x61,
                                             0x64, 0x72, 0x61, 0x79, 0x2d, 0x31,
                                             0x2e, 0x31, 0x30, 0x00};
-constexpr uint64_t kMetadataToolchainIdentity = 0x00000000010a021aull;
 constexpr uint32_t kMaxCollectionCount = 4096;
 
 bool operator==(const Hash128 &lhs, const Hash128 &rhs) noexcept {
@@ -254,23 +255,6 @@ struct NameValue {
   string Value;
 };
 
-struct CompileRequest {
-  string SourceName;
-  vector<uint8_t> RootSource;
-  vector<NameValue> Defines;
-  vector<NameValue> Assignments;
-  uint8_t Targets{0};
-  uint32_t ShaderModel{60};
-  uint8_t Optimize{1};
-  uint8_t DebugInfo{0};
-  uint8_t AllResourcesBound{0};
-  uint8_t WarningPolicy{0};
-  uint32_t SpirvTargetEnv{0};
-  uint32_t HlslVersion{2021};
-  uint32_t Reserved{0};
-  Hash128 ExpectedContract{};
-};
-
 struct DiscoveryRequest {
   string SourceName;
   vector<uint8_t> RootSource;
@@ -283,8 +267,33 @@ struct DiscoveryRequest {
   uint8_t WarningPolicy{0};
   uint32_t SpirvTargetEnv{0};
   uint32_t HlslVersion{2021};
-  uint32_t Reserved{0};
+  bool Full{false};
+  bool Enable16BitTypes{false};
+  ShaderStage Stage{ShaderStage::All};
+  string Entry;
 };
+
+struct CompileRequest : DiscoveryRequest {
+  vector<NameValue> Assignments;
+  Hash128 ExpectedContract{};
+};
+
+bool ReadSelection(WireReader &reader, DiscoveryRequest &request) {
+  uint8_t full, enable16, stage, reserved;
+  if (!reader.ReadU8(full) || full > 1 || !reader.ReadU8(enable16) ||
+      enable16 > 1 || !reader.ReadU8(stage) || !reader.ReadU8(reserved) ||
+      reserved || !reader.ReadString(request.Entry) ||
+      request.Entry.find(char(0)) != string::npos)
+    return false;
+  request.Full = full != 0;
+  request.Enable16BitTypes = enable16 != 0;
+  request.Stage = static_cast<ShaderStage>(stage);
+  if (request.Stage == ShaderStage::All ||
+      request.Stage == ShaderStage::Library)
+    return request.Entry.empty();
+  return request.Full && request.Stage <= ShaderStage::Amplification &&
+         !request.Entry.empty();
+}
 
 bool ReadNameValues(WireReader &reader, vector<NameValue> &values) {
   uint32_t count = 0;
@@ -312,7 +321,8 @@ bool HasDuplicateNames(const vector<NameValue> &values) noexcept {
   return false;
 }
 
-const hlsl::ShaderModel *LookupShaderModel(const char *stage, uint32_t encoded) {
+const hlsl::ShaderModel *LookupShaderModel(const char *stage,
+                                           uint32_t encoded) {
   // The wire stores the major digit followed by the decimal minor (69, 610).
   string version = std::to_string(encoded);
   version.insert(1, "_");
@@ -324,8 +334,7 @@ const hlsl::ShaderModel *LookupShaderModel(const char *stage, uint32_t encoded) 
 bool ValidateCompilePolicy(uint32_t shaderModel, uint8_t optimize,
                            uint8_t debugInfo, uint8_t allResourcesBound,
                            uint8_t warningPolicy, uint32_t spirvTargetEnv,
-                           uint32_t hlslVersion, uint32_t reserved,
-                           string &error) {
+                           uint32_t hlslVersion, bool enable16, string &error) {
   // A concrete stage excludes the offline library profile, lib_6_x.
   if (!LookupShaderModel("cs", shaderModel)->IsValidForDxil()) {
     error = "compile policy requests an unsupported shader model";
@@ -339,17 +348,18 @@ bool ValidateCompilePolicy(uint32_t shaderModel, uint8_t optimize,
     error = "compile policy warning policy is out of range";
     return false;
   }
-  if (spirvTargetEnv != 0) {
+  if (spirvTargetEnv > 1) {
     error = "compile policy requests an unsupported SPIR-V target environment";
     return false;
   }
   if (hlslVersion != 2016 && hlslVersion != 2017 && hlslVersion != 2018 &&
-      hlslVersion != 2021) {
+      hlslVersion != 2021 &&
+      hlslVersion != radray::shader::kRadRayDxcHlsl202x) {
     error = "compile policy requests an unsupported HLSL version";
     return false;
   }
-  if (reserved != 0) {
-    error = "compile policy reserved field must be zero";
+  if (enable16 && (shaderModel < 62 || hlslVersion < 2018)) {
+    error = "16-bit types require shader model 6.2 and HLSL 2018 or later";
     return false;
   }
   return true;
@@ -379,8 +389,7 @@ bool ReadCompileRequest(RadRayDxcBlobView view, CompileRequest &request,
       !reader.ReadU8(request.AllResourcesBound) ||
       !reader.ReadU8(request.WarningPolicy) ||
       !reader.ReadU32(request.SpirvTargetEnv) ||
-      !reader.ReadU32(request.HlslVersion) ||
-      !reader.ReadU32(request.Reserved) ||
+      !reader.ReadU32(request.HlslVersion) || !ReadSelection(reader, request) ||
       !reader.ReadHash(request.ExpectedContract) ||
       !ReadNameValues(reader, request.Defines) ||
       !ReadNameValues(reader, request.Assignments) || reader.Remaining() != 0) {
@@ -395,7 +404,8 @@ bool ReadCompileRequest(RadRayDxcBlobView view, CompileRequest &request,
   if (!ValidateCompilePolicy(request.ShaderModel, request.Optimize,
                              request.DebugInfo, request.AllResourcesBound,
                              request.WarningPolicy, request.SpirvTargetEnv,
-                             request.HlslVersion, request.Reserved, error)) {
+                             request.HlslVersion, request.Enable16BitTypes,
+                             error)) {
     return false;
   }
   return true;
@@ -419,8 +429,7 @@ bool ReadDiscoveryRequest(RadRayDxcBlobView view, DiscoveryRequest &request,
       !reader.ReadU8(request.AllResourcesBound) ||
       !reader.ReadU8(request.WarningPolicy) ||
       !reader.ReadU32(request.SpirvTargetEnv) ||
-      !reader.ReadU32(request.HlslVersion) ||
-      !reader.ReadU32(request.Reserved) ||
+      !reader.ReadU32(request.HlslVersion) || !ReadSelection(reader, request) ||
       !ReadNameValues(reader, request.Defines) || reader.Remaining() != 0) {
     error = "discovery request wire payload is invalid";
     return false;
@@ -432,30 +441,18 @@ bool ReadDiscoveryRequest(RadRayDxcBlobView view, DiscoveryRequest &request,
   if (!ValidateCompilePolicy(request.ShaderModel, request.Optimize,
                              request.DebugInfo, request.AllResourcesBound,
                              request.WarningPolicy, request.SpirvTargetEnv,
-                             request.HlslVersion, request.Reserved, error)) {
+                             request.HlslVersion, request.Enable16BitTypes,
+                             error)) {
     return false;
   }
   return true;
 }
 
 DiscoveryRequest MakeDiscoveryRequest(const CompileRequest &request) {
-  DiscoveryRequest discovery;
-  discovery.SourceName = request.SourceName;
-  discovery.RootSource = request.RootSource;
-  discovery.Defines = request.Defines;
-  discovery.Targets = request.Targets;
-  discovery.ShaderModel = request.ShaderModel;
-  discovery.Optimize = request.Optimize;
-  discovery.DebugInfo = request.DebugInfo;
-  discovery.AllResourcesBound = request.AllResourcesBound;
-  discovery.WarningPolicy = request.WarningPolicy;
-  discovery.SpirvTargetEnv = request.SpirvTargetEnv;
-  discovery.HlslVersion = request.HlslVersion;
-  discovery.Reserved = request.Reserved;
-  return discovery;
+  return request;
 }
 
-enum class ShaderKind : uint8_t { Graphics = 0, Compute = 1 };
+enum class ShaderKind : uint8_t { Graphics = 0, Compute = 1, Library = 2 };
 
 struct KeywordGroup {
   string Name;
@@ -474,56 +471,29 @@ struct ContractData {
   Hash128 Hash{};
 };
 
-// Policy parameter classes, flattened from the versioned RootSignature desc.
-enum class MetadataPolicyKind : uint32_t {
-  Table = 0,
-  RootDescriptor = 1,
-  RootConstants = 2,
-  StaticSampler = 3,
-};
-
-bool SameSamplerFact(const MetadataSamplerFact &left,
-                     const MetadataSamplerFact &right) noexcept {
-  return left.MagFilter == right.MagFilter &&
-         left.MinFilter == right.MinFilter &&
-         left.MipmapMode == right.MipmapMode &&
-         left.AddressModeU == right.AddressModeU &&
-         left.AddressModeV == right.AddressModeV &&
-         left.AddressModeW == right.AddressModeW &&
-         left.MipLodBias == right.MipLodBias &&
-         left.AnisotropyEnable == right.AnisotropyEnable &&
-         left.MaxAnisotropy == right.MaxAnisotropy &&
-         left.CompareEnable == right.CompareEnable &&
-         left.CompareOp == right.CompareOp && left.MinLod == right.MinLod &&
-         left.MaxLod == right.MaxLod && left.BorderColor == right.BorderColor &&
-         left.ReductionMode == right.ReductionMode && left.Flags == right.Flags;
-}
-
-// AST-level declaration record. This is the only authority for logical kind,
-// array count and the DX register that associates a declaration with a policy
-// parameter, so no lane has to reconstruct any of it from lowered output.
+// Source-only information, joined to live target resources after lowering.
 struct MetadataDeclarationFact {
-  string Name;
-  uint32_t Kind{static_cast<uint32_t>(MetadataBindingKind::Unknown)};
-  uint32_t Count{1};
+  string Name, BaseName, UserType;
+  uint32_t Kind{0}, Count{1};
   bool HasRegister{false};
-  uint32_t RegisterSpace{0};
-  uint32_t RegisterNumber{0};
-  bool HasVkPushConstant{false};
-  uint32_t InputAttachmentIndex{UINT32_MAX};
+  uint32_t RegisterSpace{0}, RegisterNumber{0};
+  bool HasVkPushConstant{false}, Combined{false};
+  uint32_t InputAttachmentIndex{Unknown};
+  uint32_t Set{Unknown}, Binding{Unknown}, CounterBinding{Unknown};
+  uint32_t Components{Unknown}, SampleCount{Unknown};
+  uint32_t ScalarKind{0}, BitWidth{Unknown}, Access{0};
+  vector<uint32_t> Dimensions;
 };
 
-// One RootSignature policy parameter, flattened to what the ADR-0051 mapping
-// table consumes. Descriptor table ranges become one entry per range.
-struct MetadataPolicyParameter {
-  uint32_t Kind{static_cast<uint32_t>(MetadataPolicyKind::Table)};
-  uint32_t RegisterClass{0};
-  uint32_t RegisterSpace{0};
-  uint32_t BaseRegister{0};
-  uint32_t RegisterCount{1};
-  uint32_t StageMask{0};
-  uint32_t Num32BitValues{0};
-  uint32_t SamplerIndex{kMetadataNoSampler};
+struct SourceSlot {
+  string Name, NativeName;
+  uint32_t Set, Binding;
+  bool Counter, Heap;
+};
+
+struct SourceSemantic {
+  string Entry, Name, Semantic;
+  uint32_t Storage, Location, Component, Index, Builtin, SemanticIndex;
 };
 
 struct TypeShape {
@@ -536,13 +506,10 @@ struct TypeShape {
 struct MetadataFieldDeclarationFact {
   string Parent;
   string Name;
-  uint32_t ArrayDimensions{0};
-  uint32_t ElementCount{1};
-};
-
-struct Diagnostic {
-  uint32_t Code{0};
-  string Message;
+  vector<uint32_t> Extents;
+  uint32_t ScalarKind = kMetadataScalarNone;
+  uint32_t BitCount = NotApplicable;
+  uint32_t PayloadAccess = NotApplicable;
 };
 
 Hash128 MakeContractHash(const ContractData &contract);
@@ -621,79 +588,6 @@ private:
   vector<const clang::FunctionDecl *> _seen;
 };
 
-#ifdef ENABLE_SPIRV_CODEGEN
-class RadRaySpirvResourceUseVisitor
-    : public clang::RecursiveASTVisitor<RadRaySpirvResourceUseVisitor> {
-public:
-  RadRaySpirvResourceUseVisitor(
-      clang::spirv::DeclResultIdMapper &mapper,
-      vector<clang::spirv::SpirvVariable *> &resources)
-      : _mapper(mapper), _resources(resources) {}
-
-  void TraverseEntry(const clang::FunctionDecl *entry) {
-    TraverseFunction(entry);
-    for (size_t index = 0; index < _pending.size(); ++index)
-      TraverseFunction(_pending[index]);
-  }
-
-  bool VisitDeclRefExpr(clang::DeclRefExpr *reference) {
-    clang::spirv::SpirvInstruction *instruction =
-        _mapper.getDeclEvalInfoIfRegistered(reference->getDecl());
-    auto *variable =
-        llvm::dyn_cast_or_null<clang::spirv::SpirvVariable>(instruction);
-    if (variable != nullptr && std::find(_resources.begin(), _resources.end(),
-                                         variable) == _resources.end())
-      _resources.push_back(variable);
-    return true;
-  }
-
-  bool VisitCallExpr(clang::CallExpr *call) {
-    const clang::FunctionDecl *callee = call->getDirectCallee();
-    if (callee != nullptr && callee->hasBody() &&
-        std::find(_pending.begin(), _pending.end(),
-                  callee->getCanonicalDecl()) == _pending.end())
-      _pending.push_back(callee->getCanonicalDecl());
-    return true;
-  }
-
-private:
-  void TraverseFunction(const clang::FunctionDecl *function) {
-    if (function == nullptr || !function->hasBody())
-      return;
-    const clang::FunctionDecl *canonical = function->getCanonicalDecl();
-    if (std::find(_seen.begin(), _seen.end(), canonical) != _seen.end())
-      return;
-    _seen.push_back(canonical);
-    TraverseStmt(function->getBody());
-  }
-
-  clang::spirv::DeclResultIdMapper &_mapper;
-  vector<clang::spirv::SpirvVariable *> &_resources;
-  vector<const clang::FunctionDecl *> _seen;
-  vector<const clang::FunctionDecl *> _pending;
-};
-
-class RadRaySpirvEntryPointFinder
-    : public clang::RecursiveASTVisitor<RadRaySpirvEntryPointFinder> {
-public:
-  explicit RadRaySpirvEntryPointFinder(string_view entryPointName)
-      : _entryPointName(entryPointName) {}
-
-  bool VisitFunctionDecl(clang::FunctionDecl *decl) {
-    if (_entryPoint == nullptr && decl->hasBody() &&
-        decl->getNameAsString() == _entryPointName)
-      _entryPoint = decl;
-    return true;
-  }
-
-  const clang::FunctionDecl *EntryPoint() const noexcept { return _entryPoint; }
-
-private:
-  string_view _entryPointName;
-  const clang::FunctionDecl *_entryPoint{nullptr};
-};
-#endif
-
 class RadRayContractConsumer final : public clang::ASTConsumer {
 public:
   explicit RadRayContractConsumer(RadRayContractCollector &collector)
@@ -709,8 +603,10 @@ class RadRayContractCollector final {
 public:
   explicit RadRayContractCollector(
       string sourceName, RadRayDxcTarget target = RadRayDxcTarget::DXIL,
-      ShaderStage stage = ShaderStage::Vertex)
-      : _sourceName(std::move(sourceName)), _target(target), _stage(stage) {}
+      ShaderStage stage = ShaderStage::Vertex, bool full = false,
+      string entry = {}, bool syntaxOnly = false)
+      : _sourceName(std::move(sourceName)), _target(target), _stage(stage),
+        _full(full), _selected(std::move(entry)), _syntaxOnly(syntaxOnly) {}
 
   void Install(clang::Preprocessor &pp) {
     _sourceManager = &pp.getSourceManager();
@@ -723,7 +619,8 @@ public:
   void AddEntry(clang::FunctionDecl &decl, string stage);
   void RecordDeclaration(const clang::NamedDecl &decl, MetadataBindingKind kind,
                          uint32_t count);
-  void RecordField(const clang::NamedDecl &decl, clang::QualType type, string parent);
+  void RecordField(const clang::NamedDecl &decl, clang::QualType type,
+                   string parent);
   void RecordRootSignature(const clang::FunctionDecl &decl,
                            const clang::HLSLRootSignatureAttr &attribute);
   const MetadataDeclarationFact *FindDeclaration(string_view name) const {
@@ -751,7 +648,38 @@ public:
   uint32_t ConditionDepth() const noexcept { return _conditionDepth; }
   bool IsInCondition(clang::SourceLocation location) const;
   void AddDiagnostic(uint32_t code, string message) {
-    _diagnostics.push_back({code, std::move(message)});
+    const bool advisory =
+        _full && (code == 2104 || code == 2105 || code == 2117 ||
+                  (code >= 2120 && code <= 2124));
+    (advisory ? _warnings : _diagnostics).push_back({code, std::move(message)});
+  }
+
+  void AttachFieldDeclarations() {
+    // A bare member name isn't sufficient to identify its declaration.
+    // Leave ambiguous source attributes unknown.
+    std::map<std::pair<string, string>, const MetadataFieldDeclarationFact *>
+        byName;
+    for (const auto &field : _fields) {
+      auto it =
+          byName.emplace(std::make_pair(field.Parent, field.Name), &field);
+      if (!it.second)
+        it.first->second = nullptr;
+    }
+    for (auto &type : _metadata.Types) {
+      if (type.ParentIndex == Unknown || type.Name.empty())
+        continue;
+      const auto &owner = _metadata.Types[type.ParentIndex];
+      auto it = byName.find({owner.Name, type.Name});
+      if (it != byName.end() && it->second) {
+        type.SourceScalarKind = it->second->ScalarKind;
+        type.SourceBitCount = it->second->BitCount;
+        if (type.PayloadAccess == NotApplicable &&
+            it->second->PayloadAccess != NotApplicable) {
+          type.PayloadAccess = it->second->PayloadAccess;
+          type.PayloadAccessOrigin = uint32_t(wire::Origin::Source);
+        }
+      }
+    }
   }
 
   void VisitAst(clang::ASTContext &context) {
@@ -761,11 +689,10 @@ public:
 
   bool Finalize(ContractData &contract, vector<Diagnostic> &diagnostics) const;
 
-  // Applies the ADR-0051 mapping table to the declarations this lane found
-  // live. Called once per lane, after the lane published its bindings.
-  void ApplyRootSignaturePolicy();
+  void PublishRootSignatures();
 
   bool AppendDiagnostics(vector<Diagnostic> &diagnostics) const {
+    diagnostics.insert(diagnostics.end(), _warnings.begin(), _warnings.end());
     diagnostics.insert(diagnostics.end(), _diagnostics.begin(),
                        _diagnostics.end());
     return _diagnostics.empty();
@@ -774,9 +701,8 @@ public:
   const MetadataFacts &Metadata() const noexcept { return _metadata; }
   void CollectDxilModule(llvm::Module &module);
 #ifdef ENABLE_SPIRV_CODEGEN
-  void CollectSpirvAction(clang::EmitSpirvAction &action,
-                          string_view entryPointName);
-  void CollectSpirvVertexInputs(clang::spirv::SpirvEmitter &emitter);
+  void CollectSpirvAction(clang::EmitSpirvAction &action);
+  bool FinishSpirv(const vector<uint8_t> &bytes, uint32_t environment);
 #endif
 
 private:
@@ -786,22 +712,21 @@ private:
 
   bool
   FlattenRootSignaturePolicy(const hlsl::DxilVersionedRootSignatureDesc &desc);
-  const MetadataPolicyParameter *
-  FindPolicyParameter(uint32_t registerClass, uint32_t registerSpace,
-                      uint32_t registerNumber) const;
-
   string _sourceName;
   vector<KeywordGroup> _keywordGroups;
   vector<EntryPoint> _entryPoints;
-  vector<Diagnostic> _diagnostics;
+  vector<Diagnostic> _diagnostics, _warnings;
+  std::map<string, vector<uint8_t>> _entryRoots;
   clang::SourceManager *_sourceManager{nullptr};
   vector<clang::SourceLocation> _conditionStarts;
   vector<std::pair<clang::SourceLocation, clang::SourceLocation>> _conditions;
   uint32_t _conditionDepth{0};
   RadRayDxcTarget _target{RadRayDxcTarget::DXIL};
   ShaderStage _stage{ShaderStage::Vertex};
+  bool _full;
+  string _selected;
+  bool _syntaxOnly;
   MetadataFacts _metadata;
-  vector<string> _dxilImplicitResourceNames;
   // AST-owned policy frontend state. Both lanes read exactly these facts, so a
   // lane never needs a second compile to learn the policy.
   vector<MetadataDeclarationFact> _declarations;
@@ -814,7 +739,10 @@ private:
   bool _hasRootSignatureSource{false};
   bool _hasRootSignature{false};
 #ifdef ENABLE_SPIRV_CODEGEN
-  bool _sawPushConstant{false};
+  std::map<string, vector<MetadataPropertyFact>> _entryProperties;
+  SpirvBitFields _bitFields;
+  vector<SourceSlot> _slots;
+  vector<SourceSemantic> _semantics;
 #endif
 };
 
@@ -887,8 +815,7 @@ void RadRayKeywordPragmaHandler::HandlePragma(clang::Preprocessor &pp,
 // Resource object type name, matching the keyword table clang itself uses to
 // assign a resource class (CGHLSLMS KeywordToClass): the canonical record name
 // for a plain object, the template name for a templated one.
-string HlslResourceTypeName(const clang::ASTContext &context,
-                            clang::QualType type) {
+string HlslResourceTypeName(clang::QualType type) {
   type = type.getCanonicalType();
   if (const clang::RecordType *record = type->getAsStructureType())
     return record->getDecl()->getName().str();
@@ -904,9 +831,16 @@ string HlslResourceTypeName(const clang::ASTContext &context,
 // contract stay Unknown: they only become a diagnostic if the declaration turns
 // out to be live, so an unused exotic declaration is not a contract failure.
 MetadataBindingKind HlslResourceKindFromTypeName(const string &name) {
-  if (name == "SubpassInput" || name == "SubpassInputMS") return MetadataBindingKind::InputAttachment;
+  if (name == "SubpassInput" || name == "SubpassInputMS")
+    return MetadataBindingKind::InputAttachment;
   if (name == "SamplerState" || name == "SamplerComparisonState")
     return MetadataBindingKind::Sampler;
+  if (name == "TextureBuffer")
+    return MetadataBindingKind::TextureBuffer;
+  if (name == "RaytracingAccelerationStructure")
+    return MetadataBindingKind::AccelerationStructure;
+  if (name == "FeedbackTexture2D" || name == "FeedbackTexture2DArray")
+    return MetadataBindingKind::FeedbackTexture;
   if (name == "ConstantBuffer")
     return MetadataBindingKind::CBuffer;
   if (name == "Buffer")
@@ -948,9 +882,8 @@ uint32_t HlslResourceArrayCount(const clang::ASTContext &context,
     } else if (count != 0) {
       const uint64_t extent = constant->getSize().getZExtValue();
       const uint64_t total = static_cast<uint64_t>(count) * extent;
-      count = total == 0 || total > kMaxCollectionCount
-                  ? 0u
-                  : static_cast<uint32_t>(total);
+      count =
+          total == 0 || total > UINT32_MAX ? 0u : static_cast<uint32_t>(total);
     }
     type = array->getElementType();
   }
@@ -958,50 +891,79 @@ uint32_t HlslResourceArrayCount(const clang::ASTContext &context,
 }
 
 bool RadRayContractAstVisitor::VisitFieldDecl(clang::FieldDecl *decl) {
-  _collector.RecordField(*decl, decl->getType(), decl->getParent()->getName().str());
+  _collector.RecordField(*decl, decl->getType(),
+                         decl->getParent()->getName().str());
   return true;
 }
 
-void RadRayContractCollector::RecordField(const clang::NamedDecl &decl, clang::QualType type, string parent) {
+void RadRayContractCollector::RecordField(const clang::NamedDecl &decl,
+                                          clang::QualType type, string parent) {
   MetadataFieldDeclarationFact fact;
   fact.Parent = std::move(parent);
   fact.Name = decl.getName().str();
   const clang::ASTContext &context = decl.getASTContext();
   while (const auto *array = context.getAsArrayType(type)) {
-    ++fact.ArrayDimensions;
     const auto *constant = llvm::dyn_cast<clang::ConstantArrayType>(array);
-    if (constant == nullptr || constant->getSize().getLimitedValue() > UINT_MAX)
-      fact.ElementCount = 0;
-    else if (fact.ArrayDimensions == 1)
-      fact.ElementCount = static_cast<uint32_t>(constant->getSize().getLimitedValue());
+    fact.Extents.push_back(
+        constant ? uint32_t(constant->getSize().getLimitedValue(UINT_MAX)) : 0);
     type = array->getElementType();
+  }
+  if (!type->isDependentType()) {
+    if (hlsl::IsHLSLVecType(type))
+      type = hlsl::GetHLSLVecElementType(type);
+    else if (hlsl::IsHLSLMatType(type))
+      type = hlsl::GetHLSLMatElementType(type);
+    if (type->isArithmeticType())
+      fact.ScalarKind = type->isBooleanType()         ? kMetadataScalarBool
+                        : type->isFloatingType()      ? kMetadataScalarFloat
+                        : type->isSignedIntegerType() ? kMetadataScalarSint
+                                                      : kMetadataScalarUint;
+    if (const auto *field = llvm::dyn_cast<clang::FieldDecl>(&decl))
+      if (field->isBitField() && !field->isInvalidDecl() &&
+          !field->getBitWidth()->isValueDependent())
+        fact.BitCount = field->getBitWidthValue(context);
+  }
+  for (const auto *a : decl.getUnusualAnnotations()) {
+    if (const auto *payload =
+            llvm::dyn_cast<hlsl::PayloadAccessAnnotation>(a)) {
+      if (fact.PayloadAccess == NotApplicable)
+        fact.PayloadAccess = 0;
+      for (const auto stage : payload->ShaderStages)
+        if (stage != hlsl::DXIL::PayloadAccessShaderStage::Invalid)
+          fact.PayloadAccess |=
+              uint32_t(payload->qualifier)
+              << hlsl::DxilPayloadFieldAnnotation::GetBitOffsetForShaderStage(
+                     stage);
+    }
   }
   _fields.push_back(std::move(fact));
 }
 
 bool RadRayContractAstVisitor::VisitVarDecl(clang::VarDecl *decl) {
-  if (const auto *buffer = llvm::dyn_cast<clang::HLSLBufferDecl>(decl->getDeclContext()))
+  if (const auto *buffer =
+          llvm::dyn_cast<clang::HLSLBufferDecl>(decl->getDeclContext()))
     _collector.RecordField(*decl, decl->getType(), buffer->getName().str());
   if (!decl->isFileVarDecl())
     return true;
   const clang::ASTContext &context = decl->getASTContext();
   clang::QualType type = decl->getType();
   const uint32_t count = HlslResourceArrayCount(context, type);
-  if (!hlsl::IsHLSLResourceType(type) && !decl->hasAttr<clang::VKInputAttachmentIndexAttr>())
+  if (!hlsl::IsHLSLResourceType(type) &&
+      !decl->hasAttr<clang::VKInputAttachmentIndexAttr>() &&
+      !decl->hasAttr<clang::VKPushConstantAttr>() &&
+      !decl->hasAttr<clang::VKBindingAttr>())
     return true;
   _collector.RecordDeclaration(
-      *decl, HlslResourceKindFromTypeName(HlslResourceTypeName(context, type)),
-      count);
+      *decl, HlslResourceKindFromTypeName(HlslResourceTypeName(type)), count);
   return true;
 }
 
 bool RadRayContractAstVisitor::VisitHLSLBufferDecl(
     clang::HLSLBufferDecl *decl) {
-  // tbuffer stays Unknown: it is a texture buffer on the DXIL side and has no
-  // place in the contract's logical kinds.
   _collector.RecordDeclaration(*decl,
-                               decl->isCBuffer() ? MetadataBindingKind::CBuffer
-                                                 : MetadataBindingKind::Unknown,
+                               decl->isCBuffer()
+                                   ? MetadataBindingKind::CBuffer
+                                   : MetadataBindingKind::TextureBuffer,
                                1);
   return true;
 }
@@ -1009,14 +971,28 @@ bool RadRayContractAstVisitor::VisitHLSLBufferDecl(
 bool RadRayContractAstVisitor::VisitFunctionDecl(clang::FunctionDecl *decl) {
   const clang::HLSLShaderAttr *attribute =
       decl->getAttr<clang::HLSLShaderAttr>();
-  if (attribute == nullptr || !decl->hasBody())
+  if (!decl->hasBody() || !decl->getIdentifier())
+    return true;
+  const bool selected =
+      !_collector._selected.empty() &&
+      decl->getDeclContext()->getRedeclContext()->isTranslationUnit() &&
+      decl->getName() == _collector._selected;
+  const bool exported = decl->hasAttr<clang::HLSLExportAttr>();
+  if (_collector._full && !_collector._selected.empty() && !selected)
+    return true;
+  if (!attribute && !exported && !selected)
     return true;
 
   const clang::FunctionDecl *canonical = decl->getCanonicalDecl();
   if (std::find(_seen.begin(), _seen.end(), canonical) != _seen.end())
     return true;
   _seen.push_back(canonical);
-  _collector.AddEntry(*decl, attribute->getStage().str());
+  if (selected && _collector._full)
+    _collector.AddEntry(*decl, wire::StageNames[uint8_t(_collector._stage)]);
+  else if (attribute)
+    _collector.AddEntry(*decl, attribute->getStage().str());
+  else if (exported)
+    _collector.AddEntry(*decl, "library");
   // The policy is a translation-unit fact: every stage compile of the same
   // Variant parses the same attribute, so the lanes cannot drift apart.
   if (const clang::HLSLRootSignatureAttr *rootSignature =
@@ -1065,9 +1041,10 @@ public:
   explicit RadRayFrontendObserver(
       string sourceName, RadRayDxcTarget target = RadRayDxcTarget::DXIL,
       ShaderStage stage = ShaderStage::Vertex, bool syntaxOnly = false,
-      string entryPointName = {})
-      : _collector(std::move(sourceName), target, stage),
-        _entryPointName(std::move(entryPointName)), _syntaxOnly(syntaxOnly) {}
+      string entryPointName = {}, bool full = false)
+      : _collector(std::move(sourceName), target, stage, full, entryPointName,
+                   syntaxOnly),
+        _syntaxOnly(syntaxOnly) {}
 
   std::unique_ptr<clang::FrontendAction>
   WrapAction(std::unique_ptr<clang::FrontendAction> action) override {
@@ -1083,7 +1060,10 @@ public:
 
 #ifdef ENABLE_SPIRV_CODEGEN
   void OnSpirvActionComplete(clang::EmitSpirvAction &action) override {
-    _collector.CollectSpirvAction(action, _entryPointName);
+    _collector.CollectSpirvAction(action);
+  }
+  bool FinishSpirv(const vector<uint8_t> &bytes, uint32_t environment) {
+    return _collector.FinishSpirv(bytes, environment);
   }
 #endif
 
@@ -1101,7 +1081,6 @@ public:
 
 private:
   RadRayContractCollector _collector;
-  string _entryPointName;
   bool _syntaxOnly{false};
 };
 
@@ -1112,18 +1091,11 @@ bool EndsWith(string_view value, string_view suffix) noexcept {
 }
 
 bool ParseStage(string_view value, ShaderStage &stage) noexcept {
-  if (value == "vertex") {
-    stage = ShaderStage::Vertex;
-    return true;
-  }
-  if (value == "pixel") {
-    stage = ShaderStage::Pixel;
-    return true;
-  }
-  if (value == "compute") {
-    stage = ShaderStage::Compute;
-    return true;
-  }
+  for (uint8_t i = 0; i < static_cast<uint8_t>(ShaderStage::Count); ++i)
+    if (value == wire::StageNames[i]) {
+      stage = static_cast<ShaderStage>(i);
+      return true;
+    }
   return false;
 }
 
@@ -1187,23 +1159,129 @@ void RadRayContractCollector::AddEntry(clang::FunctionDecl &decl,
     AddDiagnostic(8, "stage entry function name is invalid");
     return;
   }
-  if (IsInCondition(decl.getLocation())) {
+  if (!_full && IsInCondition(decl.getLocation())) {
     AddDiagnostic(7, "stage entry is inside conditional compilation");
     return;
   }
   _entryPoints.push_back({decl.getName().str(), stage});
+#ifdef ENABLE_SPIRV_CODEGEN
+  if (_syntaxOnly || _target != RadRayDxcTarget::SPIRV)
+    return;
+
+  // Some HLSL attributes are not expressible in SPIR-V. These are source
+  // annotations only, never evidence of a requirement in the final module.
+  const auto property = [&](const char *name, vector<uint32_t> values,
+                            string text = {}) {
+    MetadataPropertyFact p{Unknown, name, std::move(values), std::move(text)};
+    p.Origin = uint32_t(wire::Origin::Source);
+    _entryProperties[decl.getName().str()].push_back(std::move(p));
+  };
+  if (const auto *a = decl.getAttr<clang::HLSLWaveSizeAttr>())
+    property("WaveSize", {uint32_t(a->getMin()), uint32_t(a->getMax()),
+                          uint32_t(a->getPreferred())});
+  if (decl.hasAttr<clang::HLSLWaveOpsIncludeHelperLanesAttr>())
+    property("WaveOpsIncludeHelperLanes", {1});
+  if (const auto *a = decl.getAttr<clang::HLSLPatchConstantFuncAttr>())
+    property("PatchConstantFunction", {}, a->getFunctionName().str());
+  if (const auto *a = decl.getAttr<clang::HLSLMaxTessFactorAttr>()) {
+    const float factor = float(a->getFactor());
+    uint32_t bits;
+    std::memcpy(&bits, &factor, sizeof(bits));
+    property("MaxTessFactor", {bits});
+  }
+  if (stage == ShaderStage::Hull || stage == ShaderStage::Domain)
+    for (const auto *param : decl.parameters()) {
+      const auto type = param->getType();
+      if (hlsl::IsHLSLInputPatchType(type))
+        property("InputControlPoints", {hlsl::GetHLSLInputPatchCount(type)});
+      if (hlsl::IsHLSLOutputPatchType(type))
+        property("InputControlPoints", {hlsl::GetHLSLOutputPatchCount(type)});
+    }
+  if (stage == ShaderStage::Node) {
+    if (const auto *a = decl.getAttr<clang::HLSLNodeLaunchAttr>())
+      property("NodeLaunch",
+               {uint32_t(hlsl::ShaderModel::NodeLaunchTypeFromName(
+                   a->getLaunchType()))});
+    if (const auto *a = decl.getAttr<clang::HLSLNodeIdAttr>())
+      property("NodeID", {uint32_t(a->getArrayIndex())}, a->getName().str());
+    if (decl.hasAttr<clang::HLSLNodeIsProgramEntryAttr>())
+      property("NodeIsProgramEntry", {1});
+    if (const auto *a =
+            decl.getAttr<clang::HLSLNodeLocalRootArgumentsTableIndexAttr>())
+      property("NodeLocalRootArgumentsTableIndex", {a->getIndex()});
+  }
+#endif
 }
 
 void RadRayContractCollector::RecordDeclaration(const clang::NamedDecl &decl,
                                                 MetadataBindingKind kind,
                                                 uint32_t count) {
-  const string name = decl.getNameAsString();
-  if (name.empty())
+  if (decl.getDeclName().isEmpty())
     return;
   MetadataDeclarationFact fact;
-  fact.Name = name;
+  fact.Name = decl.getQualifiedNameAsString();
+  fact.BaseName = decl.getNameAsString();
   fact.Kind = static_cast<uint32_t>(kind);
   fact.Count = count;
+  if (const auto *binding = decl.getAttr<clang::VKBindingAttr>()) {
+    fact.Set = binding->getSet() == INT_MIN ? 0 : uint32_t(binding->getSet());
+    fact.Binding = binding->getBinding();
+  }
+  if (const auto *counter = decl.getAttr<clang::VKCounterBindingAttr>())
+    fact.CounterBinding = counter->getBinding();
+  fact.Combined = decl.hasAttr<clang::VKCombinedImageSamplerAttr>();
+  if (decl.hasAttr<clang::HLSLGloballyCoherentAttr>())
+    fact.Access |= wire::GloballyCoherent;
+  if (decl.hasAttr<clang::HLSLReorderCoherentAttr>())
+    fact.Access |= wire::ReorderCoherent;
+  if (const auto *var = llvm::dyn_cast<clang::VarDecl>(&decl)) {
+    const auto &context = decl.getASTContext();
+    clang::QualType type = var->getType();
+    while (const auto *array = context.getAsArrayType(type)) {
+      const auto *constant = llvm::dyn_cast<clang::ConstantArrayType>(array);
+      const uint32_t n =
+          constant ? uint32_t(constant->getSize().getLimitedValue(UINT_MAX))
+                   : 0;
+      fact.Dimensions.insert(
+          fact.Dimensions.end(),
+          {uint32_t(n ? wire::ExtentKind::Fixed : wire::ExtentKind::Runtime), n,
+           Unknown});
+      type = array->getElementType();
+    }
+    fact.UserType = HlslResourceTypeName(type);
+    if (fact.UserType.find("RasterizerOrdered") == 0)
+      fact.Access |= wire::RasterizerOrdered;
+    if (const auto *record = type->getAs<clang::RecordType>()) {
+      if (const auto *specialization =
+              llvm::dyn_cast<clang::ClassTemplateSpecializationDecl>(
+                  record->getDecl())) {
+        const auto &args = specialization->getTemplateArgs();
+        if (args.size() && args[0].getKind() == clang::TemplateArgument::Type) {
+          auto element = args[0].getAsType();
+          if (hlsl::IsHLSLVecType(element)) {
+            fact.Components = hlsl::GetHLSLVecSize(element);
+            element = hlsl::GetHLSLVecElementType(element);
+          } else if (element->isArithmeticType())
+            fact.Components = 1;
+          if (element->isArithmeticType() && !element->isDependentType()) {
+            fact.BitWidth = uint32_t(context.getTypeSize(element));
+            fact.ScalarKind = element->isBooleanType()    ? kMetadataScalarBool
+                              : element->isFloatingType() ? kMetadataScalarFloat
+                              : element->isSignedIntegerType()
+                                  ? kMetadataScalarSint
+                                  : kMetadataScalarUint;
+          }
+        }
+        if (args.size() >= 2 &&
+            fact.UserType.find("Texture2DMS") != string::npos &&
+            args[1].getKind() == clang::TemplateArgument::Integral) {
+          const auto n = args[1].getAsIntegral().getLimitedValue(UINT_MAX);
+          if (n)
+            fact.SampleCount = uint32_t(n);
+        }
+      }
+    }
+  }
   for (const hlsl::UnusualAnnotation *annotation :
        decl.getUnusualAnnotations()) {
     const auto *assignment =
@@ -1219,16 +1297,9 @@ void RadRayContractCollector::RecordDeclaration(const clang::NamedDecl &decl,
   // Only observable on the SPIR-V lane, where the attribute is in the language;
   // the DXIL lane associates a push declaration through its register instead.
   fact.HasVkPushConstant = decl.hasAttr<clang::VKPushConstantAttr>();
-  if (const auto *attr = decl.getAttr<clang::VKInputAttachmentIndexAttr>()) fact.InputAttachmentIndex = attr->getIndex();
-  // DXC has already assigned a register to every live resource by the time a
-  // lane reports it, so the authored annotation is the only way to tell an
-  // implicit assignment apart. Recorded before dead-resource removal, checked
-  // after it.
-  if (!fact.HasRegister && std::find(_dxilImplicitResourceNames.begin(),
-                                     _dxilImplicitResourceNames.end(),
-                                     name) == _dxilImplicitResourceNames.end())
-    _dxilImplicitResourceNames.push_back(name);
-  if (FindDeclaration(name) != nullptr)
+  if (const auto *attr = decl.getAttr<clang::VKInputAttachmentIndexAttr>())
+    fact.InputAttachmentIndex = attr->getIndex();
+  if (FindDeclaration(fact.Name))
     return;
   _declarations.push_back(std::move(fact));
 }
@@ -1244,38 +1315,28 @@ bool RadRayContractCollector::Finalize(ContractData &contract,
   contract.KeywordGroups = _keywordGroups;
   contract.EntryPoints = _entryPoints;
 
-  uint32_t vertexCount = 0;
-  uint32_t pixelCount = 0;
-  uint32_t computeCount = 0;
-  for (const EntryPoint &entry : contract.EntryPoints) {
-    vertexCount += entry.Stage == ShaderStage::Vertex;
-    pixelCount += entry.Stage == ShaderStage::Pixel;
-    computeCount += entry.Stage == ShaderStage::Compute;
-  }
-  if (computeCount != 0 && (vertexCount != 0 || pixelCount != 0)) {
+  if (contract.EntryPoints.empty() && _stage != ShaderStage::Library) {
     diagnostics.push_back(
-        {14, "graphics and compute entries cannot share a source unit"});
+        {10, _selected.empty() ? "source has no [shader] or exported entry"
+                               : "selected entry was not found in the source"});
     return false;
   }
-  if (computeCount == 0 && vertexCount == 0) {
-    diagnostics.push_back({10, "graphics source has no vertex entry"});
+  if (contract.EntryPoints.size() > kMaxCollectionCount) {
+    diagnostics.push_back({10, "source exceeds the entry limit"});
     return false;
   }
-  if (computeCount == 0 && vertexCount > 1) {
-    diagnostics.push_back({11, "graphics source has multiple vertex entries"});
-    return false;
+  uint32_t mask = 0;
+  bool library = _stage == ShaderStage::Library;
+  for (const auto &entry : contract.EntryPoints) {
+    const auto bit = MetadataStageBitFor(entry.Stage);
+    library |= entry.Stage >= ShaderStage::RayGeneration || (mask & bit) != 0;
+    mask |= bit;
   }
-  if (pixelCount > 1) {
-    diagnostics.push_back({12, "graphics source has multiple pixel entries"});
-    return false;
-  }
-  if (computeCount > 1) {
-    diagnostics.push_back({13, "compute source has multiple entries"});
-    return false;
-  }
-
-  contract.Kind =
-      computeCount == 0 ? ShaderKind::Graphics : ShaderKind::Compute;
+  const auto compute = MetadataStageBitFor(ShaderStage::Compute);
+  library |= (mask & compute) != 0 && mask != compute;
+  contract.Kind = library           ? ShaderKind::Library
+                  : mask == compute ? ShaderKind::Compute
+                                    : ShaderKind::Graphics;
   std::sort(contract.KeywordGroups.begin(), contract.KeywordGroups.end(),
             [](const KeywordGroup &lhs, const KeywordGroup &rhs) {
               return lhs.Name < rhs.Name;
@@ -1290,7 +1351,7 @@ bool RadRayContractCollector::Finalize(ContractData &contract,
 }
 
 uint32_t MetadataStageBitFor(ShaderStage stage) noexcept {
-  return 1u << static_cast<uint8_t>(stage);
+  return wire::StageBit(stage);
 }
 
 // D3D register class of a logical kind: b, t, u or s. Read-write kinds live in
@@ -1303,12 +1364,19 @@ uint32_t MetadataRegisterNamespace(MetadataBindingKind kind) noexcept {
   case MetadataBindingKind::StructuredBuffer:
   case MetadataBindingKind::RawBuffer:
   case MetadataBindingKind::InputAttachment:
+  case MetadataBindingKind::TextureBuffer:
+  case MetadataBindingKind::AccelerationStructure:
+  case MetadataBindingKind::CombinedImageSampler:
+  case MetadataBindingKind::StorageBuffer:
   case MetadataBindingKind::Texture:
     return 1;
   case MetadataBindingKind::RWTypedBuffer:
   case MetadataBindingKind::RWStructuredBuffer:
   case MetadataBindingKind::RWRawBuffer:
   case MetadataBindingKind::RWTexture:
+  case MetadataBindingKind::FeedbackTexture:
+  case MetadataBindingKind::CounterBuffer:
+  case MetadataBindingKind::RWStorageBuffer:
     return 2;
   case MetadataBindingKind::Sampler:
     return 3;
@@ -1316,33 +1384,6 @@ uint32_t MetadataRegisterNamespace(MetadataBindingKind kind) noexcept {
     break;
   }
   return 0xffffffffu;
-}
-
-MetadataBindingFact *AddMetadataBinding(MetadataFacts &facts, string name,
-                                        uint32_t group, uint32_t binding,
-                                        MetadataBindingKind kind,
-                                        uint32_t count, ShaderStage stage,
-                                        uint32_t flags) {
-  if (name.empty())
-    return nullptr;
-  const auto found =
-      std::find_if(facts.Bindings.begin(), facts.Bindings.end(),
-                   [&](const MetadataBindingFact &value) noexcept {
-                     return value.Name == name && value.Group == group &&
-                            value.Binding == binding &&
-                            value.Type == static_cast<uint32_t>(kind);
-                   });
-  if (found != facts.Bindings.end()) {
-    found->StageMask |= MetadataStageBitFor(stage);
-    found->Count = std::max(found->Count, std::max(1u, count));
-    found->Flags |= flags;
-    return &*found;
-  }
-  facts.Bindings.push_back({std::move(name), group, binding,
-                            MetadataRegisterNamespace(kind),
-                            static_cast<uint32_t>(kind), std::max(1u, count),
-                            MetadataStageBitFor(stage), flags});
-  return &facts.Bindings.back();
 }
 
 uint32_t DxilScalarByteSize(const llvm::Type *type) noexcept {
@@ -1357,82 +1398,6 @@ uint32_t DxilScalarByteSize(const llvm::Type *type) noexcept {
   if (type->isDoubleTy())
     return 8;
   return 0;
-}
-
-uint32_t DxilTypeSize(const llvm::Type *type,
-                      const hlsl::DxilTypeSystem &typeSystem) noexcept {
-  if (type == nullptr)
-    return 0;
-  if (const auto *structType = llvm::dyn_cast<llvm::StructType>(type)) {
-    const hlsl::DxilStructAnnotation *annotation =
-        typeSystem.GetStructAnnotation(structType);
-    if (annotation != nullptr && annotation->GetCBufferSize() != 0)
-      return annotation->GetCBufferSize();
-    uint32_t size = 0;
-    for (const llvm::Type *field : structType->elements())
-      size += DxilTypeSize(field, typeSystem);
-    return size;
-  }
-  if (const auto *arrayType = llvm::dyn_cast<llvm::ArrayType>(type))
-    return DxilTypeSize(arrayType->getElementType(), typeSystem) *
-           static_cast<uint32_t>(arrayType->getNumElements());
-  if (const auto *vectorType = llvm::dyn_cast<llvm::VectorType>(type))
-    return DxilScalarByteSize(vectorType->getElementType()) *
-           static_cast<uint32_t>(vectorType->getNumElements());
-  return DxilScalarByteSize(type);
-}
-
-uint32_t
-DxilAnnotatedTypeSize(const llvm::Type *type,
-                      const hlsl::DxilFieldAnnotation &fieldAnnotation,
-                      const hlsl::DxilTypeSystem &typeSystem) noexcept {
-  if (fieldAnnotation.HasMatrixAnnotation()) {
-    const hlsl::DxilMatrixAnnotation &matrix =
-        fieldAnnotation.GetMatrixAnnotation();
-    const llvm::Type *elementType = type;
-    if (const auto *arrayType = llvm::dyn_cast<llvm::ArrayType>(elementType))
-      elementType = arrayType->getElementType();
-    if (const auto *vectorType = llvm::dyn_cast<llvm::VectorType>(elementType))
-      elementType = vectorType->getElementType();
-    const uint32_t scalarSize = DxilScalarByteSize(elementType);
-    const uint32_t registerCount =
-        matrix.Orientation == hlsl::MatrixOrientation::RowMajor ? matrix.Rows
-                                                                : matrix.Cols;
-    return registerCount * 16u * std::max(1u, scalarSize / 4u);
-  }
-  return DxilTypeSize(type, typeSystem);
-}
-
-void CollectReachableDxilStructs(const llvm::Type *type,
-                                 vector<const llvm::StructType *> &reachable) {
-  if (type == nullptr)
-    return;
-  if (const auto *arrayType = llvm::dyn_cast<llvm::ArrayType>(type)) {
-    CollectReachableDxilStructs(arrayType->getElementType(), reachable);
-    return;
-  }
-  const auto *structType = llvm::dyn_cast<llvm::StructType>(type);
-  if (structType == nullptr)
-    return;
-  if (std::find(reachable.begin(), reachable.end(), structType) !=
-      reachable.end())
-    return;
-  reachable.push_back(structType);
-  for (const llvm::Type *field : structType->elements())
-    CollectReachableDxilStructs(field, reachable);
-}
-
-uint32_t DxilFieldKind(const llvm::Type *type,
-                       const hlsl::DxilFieldAnnotation &annotation) noexcept {
-  if (annotation.HasMatrixAnnotation())
-    return 3u;
-  if (llvm::isa<llvm::StructType>(type))
-    return 4u;
-  if (llvm::isa<llvm::ArrayType>(type))
-    return 5u;
-  if (llvm::isa<llvm::VectorType>(type))
-    return 2u;
-  return 1u;
 }
 
 uint32_t ScalarKindFromCompType(const hlsl::CompType &compType) noexcept {
@@ -1498,41 +1463,6 @@ void ApplyTypeShape(MetadataTypeFact &fact, const TypeShape &shape) noexcept {
   fact.ColumnCount = shape.ColumnCount;
 }
 
-bool SameTypePayload(const MetadataTypeFact &left,
-                     const MetadataTypeFact &right) noexcept {
-  return left.Name == right.Name && left.Kind == right.Kind &&
-         left.ElementCount == right.ElementCount &&
-         left.Offset == right.Offset && left.Size == right.Size &&
-         left.Stride == right.Stride && left.Flags == right.Flags &&
-         left.UnderlyingType == right.UnderlyingType &&
-         left.ScalarKind == right.ScalarKind &&
-         left.RowCount == right.RowCount &&
-         left.ColumnCount == right.ColumnCount &&
-         left.ElementKind == right.ElementKind &&
-         left.ElementSize == right.ElementSize &&
-         left.MatrixStride == right.MatrixStride;
-}
-
-bool ResolveMetadataTypeIndices(vector<MetadataTypeFact> &types) {
-  for (MetadataTypeFact &type : types) {
-    if (type.UnderlyingType.empty())
-      continue;
-    const auto found =
-        std::find_if(types.begin(), types.end(),
-                     [&](const MetadataTypeFact &candidate) noexcept {
-                       return candidate.ParentIndex == kMetadataNoParent &&
-                              candidate.Kind == 4u &&
-                              candidate.Name == type.UnderlyingType;
-                     });
-    if (found != types.end()) {
-      type.TypeIndex = static_cast<uint32_t>(found - types.begin());
-    } else if (type.Kind == 4u) {
-      return false;
-    }
-  }
-  return true;
-}
-
 string DxilStructName(const llvm::StructType *type) {
   string name = type->getName().str();
   for (const string_view prefix :
@@ -1546,179 +1476,206 @@ string DxilStructName(const llvm::StructType *type) {
   return name;
 }
 
-uint32_t CollectDxilTypeFacts(const hlsl::DxilTypeSystem &typeSystem,
-                              const llvm::StructType *root,
-                              MetadataFacts &facts,
-                              const vector<MetadataFieldDeclarationFact> &fields) {
-  vector<const llvm::StructType *> ordered;
-  const auto collectType = [&](const llvm::Type *type,
-                               const auto &self) -> void {
-    if (const auto *array = llvm::dyn_cast<llvm::ArrayType>(type)) {
-      self(array->getElementType(), self);
-      return;
-    }
-    const auto *structure = llvm::dyn_cast<llvm::StructType>(type);
-    if (structure == nullptr ||
-        std::find(ordered.begin(), ordered.end(), structure) != ordered.end())
-      return;
-    for (const llvm::Type *field : structure->elements())
-      self(field, self);
-    ordered.push_back(structure);
-  };
-  collectType(root, collectType);
+class DxilLayoutReader {
+  const hlsl::DxilTypeSystem &annotations;
+  const llvm::DataLayout &layout;
+  const vector<MetadataFieldDeclarationFact> &fields;
+  MetadataFacts &facts;
+  std::map<std::pair<const llvm::StructType *, bool>, uint32_t> structures;
 
-  for (const llvm::StructType *type : ordered) {
-    const string typeName = DxilStructName(type);
-    const auto existing =
-        std::find_if(facts.Types.begin(), facts.Types.end(),
-                     [&](const MetadataTypeFact &fact) noexcept {
-                       return fact.ParentIndex == kMetadataNoParent &&
-                              fact.Kind == 4u && fact.Name == typeName;
-                     });
-    if (existing != facts.Types.end())
-      continue;
-    const hlsl::DxilStructAnnotation *annotation =
-        typeSystem.GetStructAnnotation(type);
-    const uint32_t size =
-        annotation != nullptr && annotation->GetCBufferSize() != 0
-            ? annotation->GetCBufferSize()
-            : DxilTypeSize(type, typeSystem);
-    const uint32_t parentIndex = static_cast<uint32_t>(facts.Types.size());
-    facts.Types.push_back({typeName,
-                           kMetadataNoParent,
-                           4u,
-                           1u,
-                           0u,
-                           size,
-                           size,
-                           0u,
-                           kMetadataNoType,
-                           {}});
-    const uint32_t parentSize = facts.Types[parentIndex].Size;
-    vector<uint32_t> offsets;
-    offsets.reserve(type->getNumElements());
-    uint32_t runningOffset = 0;
-    for (uint32_t fieldIndex = 0; fieldIndex < type->getNumElements();
-         ++fieldIndex) {
-      const hlsl::DxilFieldAnnotation *fieldAnnotation = nullptr;
-      if (annotation != nullptr && fieldIndex < annotation->GetNumFields())
-        fieldAnnotation = &annotation->GetFieldAnnotation(fieldIndex);
-      uint32_t offset = runningOffset;
-      if (fieldAnnotation != nullptr && fieldAnnotation->HasCBufferOffset())
-        offset = fieldAnnotation->GetCBufferOffset();
-      offsets.push_back(offset);
-      runningOffset =
-          offset + DxilTypeSize(type->getElementType(fieldIndex), typeSystem);
-    }
-    for (uint32_t fieldIndex = 0; fieldIndex < type->getNumElements();
-         ++fieldIndex) {
-      const hlsl::DxilFieldAnnotation *fieldAnnotation = nullptr;
-      if (annotation != nullptr && fieldIndex < annotation->GetNumFields())
-        fieldAnnotation = &annotation->GetFieldAnnotation(fieldIndex);
-      hlsl::DxilFieldAnnotation emptyAnnotation;
-      if (fieldAnnotation == nullptr)
-        fieldAnnotation = &emptyAnnotation;
-      const llvm::Type *fieldType = type->getElementType(fieldIndex);
-      const uint32_t offset = offsets[fieldIndex];
-      MetadataTypeFact fact;
-      fact.Name = fieldAnnotation->HasFieldName()
-                      ? fieldAnnotation->GetFieldName()
-                      : ("field" + std::to_string(fieldIndex));
-      fact.ParentIndex = parentIndex;
-      fact.Offset = offset;
-      const auto source = std::find_if(fields.begin(), fields.end(),
-          [&](const MetadataFieldDeclarationFact &field) {
-            return field.Parent == typeName && field.Name == fact.Name;
-          });
-      if (source != fields.end() &&
-          (source->ArrayDimensions > 1 || source->ElementCount == 0))
-        return kMetadataNoType;
-      bool isArray = source != fields.end() ? source->ArrayDimensions != 0
-                                           : llvm::isa<llvm::ArrayType>(fieldType) && !fieldAnnotation->HasMatrixAnnotation();
-      const llvm::Type *element = fieldType;
-      if (isArray) {
-        const auto *array = llvm::dyn_cast<llvm::ArrayType>(fieldType);
-        if (array == nullptr)
-          return kMetadataNoType;
-        fact.ElementCount = source != fields.end() ? source->ElementCount
-            : static_cast<uint32_t>(array->getNumElements());
-        element = array->getElementType();
-      }
-      fact.ElementKind = DxilFieldKind(element, *fieldAnnotation);
-      fact.Kind = isArray ? 5u : fact.ElementKind;
-      if (const auto *structure = llvm::dyn_cast<llvm::StructType>(element)) {
-        if (!fieldAnnotation->HasMatrixAnnotation()) {
-          fact.UnderlyingType = DxilStructName(structure);
-          const auto found = std::find_if(facts.Types.begin(), facts.Types.end(),
-              [&](const MetadataTypeFact &candidate) {
-                return candidate.ParentIndex == kMetadataNoParent && candidate.Name == fact.UnderlyingType;
-              });
-          if (found == facts.Types.end())
-            return kMetadataNoType;
-          fact.ElementSize = found->Size;
-          fact.RowCount = fact.ColumnCount = 0;
-        }
-      }
-      if (fact.ElementKind != 4u) {
-        ApplyTypeShape(fact, DxilTypeShape(element, *fieldAnnotation));
-        if (!fieldAnnotation->HasCompType() || (fieldAnnotation->GetCompType().GetSizeInBits() != 32 && !fieldAnnotation->GetCompType().IsBoolTy()))
-          return kMetadataNoType;
-        if (fact.ElementKind == 3u) {
-          if (fact.ScalarKind != kMetadataScalarFloat || fact.RowCount < 2 || fact.RowCount > 4 ||
-              fact.ColumnCount < 2 || fact.ColumnCount > 4)
-            return kMetadataNoType;
-          // DXIL legacy cbuffer rows start at 128-bit registers.
-          fact.MatrixStride = 16;
-          const bool rowMajor = (fact.Flags & kMetadataTypeFlagRowMajor) != 0;
-          const uint32_t major = rowMajor ? fact.RowCount : fact.ColumnCount;
-          const uint32_t minor = rowMajor ? fact.ColumnCount : fact.RowCount;
-          fact.ElementSize = (major - 1) * fact.MatrixStride + minor * 4;
-        } else if (fact.ElementKind == 1u || fact.ElementKind == 2u) {
-          if (fact.ColumnCount < 1 || fact.ColumnCount > 4)
-            return kMetadataNoType;
-          fact.ElementSize = fact.ColumnCount * 4;
-        } else {
-          return kMetadataNoType;
-        }
-      }
-      if (isArray) {
-        // Each legacy cbuffer array element starts at a new register.
-        const uint64_t stride = (uint64_t(fact.ElementSize) + 15u) & ~uint64_t(15u);
-        const uint64_t span = (uint64_t(fact.ElementCount) - 1u) * stride + fact.ElementSize;
-        if (stride > UINT_MAX || span > UINT_MAX)
-          return kMetadataNoType;
-        fact.Stride = static_cast<uint32_t>(stride);
-        fact.Size = static_cast<uint32_t>(span);
-      } else {
-        fact.Size = fact.ElementSize;
-      }
-      if (fact.Size == 0 || uint64_t(fact.Offset) + fact.Size > parentSize)
-        return kMetadataNoType;
-      facts.Types.push_back(std::move(fact));
-    }
-    auto &rootFact = facts.Types[parentIndex];
-    rootFact.Size = 0;
-    for (size_t child = parentIndex + 1; child < facts.Types.size(); ++child)
-      rootFact.Size = std::max(rootFact.Size, facts.Types[child].Offset + facts.Types[child].Size);
-    rootFact.ElementSize = rootFact.Size;
-    rootFact.ElementKind = 4u;
-    rootFact.Stride = 0;
-    rootFact.RowCount = rootFact.ColumnCount = 0;
+  static uint32_t Size(uint64_t n) {
+    return n >= NotApplicable ? Unknown : uint32_t(n);
+  }
+  static uint32_t RoundRegister(uint32_t n) {
+    return Size((uint64_t(n) + 15) & ~uint64_t(15));
   }
 
-  if (!ResolveMetadataTypeIndices(facts.Types))
-    return kMetadataNoType;
-  const string rootName = DxilStructName(root);
-  const auto owner =
-      std::find_if(facts.Types.begin(), facts.Types.end(),
-                   [&](const MetadataTypeFact &fact) noexcept {
-                     return fact.ParentIndex == kMetadataNoParent &&
-                            fact.Kind == 4u && fact.Name == rootName;
-                   });
-  return owner == facts.Types.end()
-             ? kMetadataNoType
-             : static_cast<uint32_t>(owner - facts.Types.begin());
-}
+  MetadataTypeFact Field(llvm::Type *type, const hlsl::DxilFieldAnnotation &a,
+                         const string &owner, bool legacy) {
+    MetadataTypeFact t;
+    if (a.HasFieldName())
+      t.Name = a.GetFieldName();
+    const auto source =
+        std::find_if(fields.begin(), fields.end(),
+                     [&](const MetadataFieldDeclarationFact &field) {
+                       return field.Parent == owner && field.Name == t.Name;
+                     });
+    vector<uint32_t> extents;
+    if (source != fields.end())
+      extents = source->Extents;
+    llvm::Type *element = type;
+    vector<uint32_t> strides;
+    while (auto *array = llvm::dyn_cast<llvm::ArrayType>(element)) {
+      if (a.HasMatrixAnnotation() && strides.size() >= extents.size())
+        break;
+      element = array->getElementType();
+      if (strides.size() >= extents.size())
+        extents.push_back(Size(array->getNumElements()));
+      strides.push_back(element->isSized()
+                            ? Size(layout.getTypeAllocSize(element))
+                            : Unknown);
+    }
+    if (auto *nested = llvm::dyn_cast<llvm::StructType>(element);
+        nested && !a.HasMatrixAnnotation()) {
+      t.ElementKind = uint32_t(wire::TypeKind::Struct);
+      t.RowCount = t.ColumnCount = 0;
+      t.TypeIndex = Struct(nested, legacy);
+      t.UnderlyingType = facts.Types[t.TypeIndex].Name;
+      t.ElementSize = facts.Types[t.TypeIndex].Size;
+      t.AllocationSize = facts.Types[t.TypeIndex].AllocationSize;
+      t.Alignment = facts.Types[t.TypeIndex].Alignment;
+    } else {
+      ApplyTypeShape(t, DxilTypeShape(element, a));
+      llvm::Type *scalar = element;
+      while (scalar->isArrayTy() || scalar->isVectorTy())
+        scalar = scalar->isArrayTy() ? scalar->getArrayElementType()
+                                     : scalar->getVectorElementType();
+      uint32_t bytes = DxilScalarByteSize(scalar);
+      if (a.HasCompType() && !a.GetCompType().IsInvalid()) {
+        const auto comp = a.GetCompType();
+        t.NativeComponentType = uint32_t(comp.GetKind());
+        if (!bytes || a.HasMatrixAnnotation())
+          bytes = comp.IsBoolTy() ? 4 : std::max(1u, comp.GetSizeInBits() / 8u);
+      }
+      if (t.ScalarKind == kMetadataScalarBool)
+        bytes = 4;
+      t.Alignment = bytes ? bytes : Unknown;
+      t.BitWidth = bytes ? bytes * 8 : Unknown;
+      t.ElementKind = uint32_t(a.HasMatrixAnnotation() ? wire::TypeKind::Matrix
+                               : t.ColumnCount > 1 ? wire::TypeKind::Vector
+                                                   : wire::TypeKind::Scalar);
+      if (!bytes) {
+        t.ElementKind = uint32_t(wire::TypeKind::Opaque);
+        t.ElementSize = element->isSized()
+                            ? Size(layout.getTypeStoreSize(element))
+                            : Unknown;
+      } else if (a.HasMatrixAnnotation()) {
+        const bool rowMajor = (t.Flags & wire::RowMajor) != 0;
+        const uint32_t major = rowMajor ? t.RowCount : t.ColumnCount;
+        const uint32_t minor = rowMajor ? t.ColumnCount : t.RowCount;
+        t.MatrixStride = legacy ? RoundRegister(minor * bytes) : minor * bytes;
+        t.ElementSize =
+            major ? (major - 1) * t.MatrixStride + minor * bytes : 0;
+        t.AllocationSize = major * t.MatrixStride;
+      } else {
+        t.ElementSize = Size(uint64_t(bytes) * t.ColumnCount);
+      }
+      if (t.AllocationSize == Unknown)
+        t.AllocationSize = t.ElementSize;
+    }
+    t.Kind = extents.empty() ? t.ElementKind : uint32_t(wire::TypeKind::Array);
+    t.Size = t.ElementSize;
+    t.Dimensions.resize(3 * extents.size());
+    for (size_t n = extents.size(); n; --n) {
+      const uint32_t count = extents[n - 1];
+      uint32_t stride = legacy                ? RoundRegister(t.Size)
+                        : n <= strides.size() ? strides[n - 1]
+                                              : t.AllocationSize;
+      t.Dimensions[3 * (n - 1)] =
+          uint32_t(count ? wire::ExtentKind::Fixed : wire::ExtentKind::Runtime);
+      t.Dimensions[3 * (n - 1) + 1] = count;
+      t.Dimensions[3 * (n - 1) + 2] = stride;
+      t.Stride = stride;
+      t.ElementCount = Size(uint64_t(t.ElementCount) * count);
+      t.Size = count ? Size(uint64_t(count - 1) * stride + t.Size) : Unknown;
+      t.AllocationSize = count ? Size(uint64_t(count) * stride) : Unknown;
+    }
+    return t;
+  }
+
+public:
+  DxilLayoutReader(const hlsl::DxilTypeSystem &annotations,
+                   const llvm::DataLayout &layout,
+                   const vector<MetadataFieldDeclarationFact> &fields,
+                   MetadataFacts &facts)
+      : annotations(annotations), layout(layout), fields(fields), facts(facts) {
+  }
+
+  uint32_t Struct(llvm::StructType *type, bool legacy) {
+    const auto key = std::make_pair(type, legacy);
+    auto it = structures.find(key);
+    if (it != structures.end())
+      return it->second;
+    MetadataTypeFact root;
+    root.Name = DxilStructName(type);
+    root.Kind = root.ElementKind = uint32_t(wire::TypeKind::Struct);
+    root.RowCount = root.ColumnCount = 0;
+    const uint32_t index = uint32_t(facts.Types.size());
+    structures.emplace(key, index);
+    facts.Types.push_back(root);
+    const auto *annotation = annotations.GetStructAnnotation(type);
+    const auto *payload = annotations.GetPayloadAnnotation(type);
+    const auto *offsets =
+        type->isSized() ? layout.getStructLayout(type) : nullptr;
+    uint32_t size = 0;
+    for (uint32_t n = 0; n < type->getNumElements(); ++n) {
+      hlsl::DxilFieldAnnotation empty;
+      const auto &a = annotation && n < annotation->GetNumFields()
+                          ? annotation->GetFieldAnnotation(n)
+                          : empty;
+      auto t = Field(type->getElementType(n), a, root.Name, legacy);
+      t.Member = n;
+      t.ParentIndex = index;
+      if (annotation && n < annotation->GetNumFields())
+        t.Precise = a.IsPrecise();
+      if (payload && n < payload->GetNumFields()) {
+        t.PayloadAccess =
+            payload->GetFieldAnnotation(n).GetPayloadFieldQualifierMask();
+        t.PayloadAccessOrigin = uint32_t(wire::Origin::Bytecode);
+      }
+      t.Offset = legacy && a.HasCBufferOffset() ? a.GetCBufferOffset()
+                 : offsets ? Size(offsets->getElementOffset(n))
+                           : Unknown;
+      size = std::max(size, Size(uint64_t(t.Offset) + t.Size));
+      if (a.HasBitFields()) {
+        uint32_t bitOffset = 0;
+        for (const auto &bit : a.GetBitFields()) {
+          auto field = t;
+          if (bit.HasFieldName())
+            field.Name = bit.GetFieldName();
+          if (bit.HasCompType()) {
+            field.ScalarKind = ScalarKindFromCompType(bit.GetCompType());
+            field.NativeComponentType = uint32_t(bit.GetCompType().GetKind());
+          }
+          field.Flags |= wire::BitField;
+          field.BitOffset = bitOffset;
+          field.BitCount = bit.GetBitFieldWidth();
+          bitOffset += field.BitCount;
+          facts.Types.push_back(std::move(field));
+        }
+      } else {
+        facts.Types.push_back(std::move(t));
+      }
+    }
+    auto &record = facts.Types[index];
+    record.Size = record.ElementSize = size;
+    record.AllocationSize = legacy    ? RoundRegister(size)
+                            : offsets ? Size(offsets->getSizeInBytes())
+                                      : Unknown;
+    record.Alignment = legacy    ? 16u
+                       : offsets ? layout.getABITypeAlignment(type)
+                                 : Unknown;
+    return index;
+  }
+
+  uint32_t Element(llvm::Type *element, bool legacy,
+                   const MetadataBindingFact &b,
+                   const hlsl::DxilFieldAnnotation *annotation = nullptr) {
+    if (auto *structure = llvm::dyn_cast<llvm::StructType>(element))
+      return Struct(structure, legacy);
+    hlsl::DxilFieldAnnotation none;
+    auto t = Field(element, annotation ? *annotation : none, {}, legacy);
+    if (annotation)
+      t.Precise = annotation->IsPrecise();
+    if (b.ScalarKind) {
+      t.ScalarKind = b.ScalarKind;
+      t.NativeComponentType = b.NativeComponentType;
+    }
+    const auto index = uint32_t(facts.Types.size());
+    facts.Types.push_back(std::move(t));
+    return index;
+  }
+};
 
 uint32_t DxilRegisterClass(hlsl::DXIL::ResourceClass resourceClass) noexcept {
   switch (resourceClass) {
@@ -1730,6 +1687,8 @@ uint32_t DxilRegisterClass(hlsl::DXIL::ResourceClass resourceClass) noexcept {
     return 2;
   case hlsl::DXIL::ResourceClass::Sampler:
     return 3;
+  case hlsl::DXIL::ResourceClass::Invalid:
+    return Unknown;
   }
   return 0xffffffffu;
 }
@@ -1745,6 +1704,13 @@ MetadataBindingKind DxilBindingKind(const hlsl::DxilResourceBase &resource) {
   const hlsl::DXIL::ResourceKind kind = resource.GetKind();
   const bool rw = resource.GetClass() == hlsl::DXIL::ResourceClass::UAV;
   switch (kind) {
+  case hlsl::DXIL::ResourceKind::TBuffer:
+    return MetadataBindingKind::TextureBuffer;
+  case hlsl::DXIL::ResourceKind::RTAccelerationStructure:
+    return MetadataBindingKind::AccelerationStructure;
+  case hlsl::DXIL::ResourceKind::FeedbackTexture2D:
+  case hlsl::DXIL::ResourceKind::FeedbackTexture2DArray:
+    return MetadataBindingKind::FeedbackTexture;
   case hlsl::DXIL::ResourceKind::TypedBuffer:
     return rw ? MetadataBindingKind::RWTypedBuffer
               : MetadataBindingKind::TypedBuffer;
@@ -1766,39 +1732,56 @@ MetadataBindingFact *
 AddDxilResourceFact(const hlsl::DxilResourceBase &resource,
                     const MetadataDeclarationFact *declaration,
                     MetadataFacts &facts, ShaderStage stage,
-                    vector<Diagnostic> &diagnostics) {
+                    vector<Diagnostic> &diagnostics, bool full) {
   const uint32_t registerClass = DxilRegisterClass(resource.GetClass());
   if (registerClass == 0xffffffffu)
     return nullptr;
-  const string name = resource.GetGlobalName();
+  const string name =
+      declaration ? declaration->Name : resource.GetGlobalName();
   const MetadataBindingKind lowered = DxilBindingKind(resource);
   const MetadataBindingKind kind =
-      declaration != nullptr
+      declaration != nullptr && declaration->Kind
           ? static_cast<MetadataBindingKind>(declaration->Kind)
           : lowered;
-  if (kind == MetadataBindingKind::Unknown) {
+  if (!full && kind == MetadataBindingKind::Unknown) {
     diagnostics.push_back(
         {2118,
          "resource '" + name +
              "' has a declaration type outside the RadRay shader contract"});
     return nullptr;
   }
-  if (lowered != MetadataBindingKind::Unknown && lowered != kind) {
+  if (lowered != MetadataBindingKind::Unknown && lowered != kind &&
+      kind != MetadataBindingKind::TextureBuffer) {
     diagnostics.push_back(
         {2119, "resource '" + name +
                    "' logical kind disagrees with its DXIL lowering"});
     return nullptr;
   }
   const uint32_t binding = resource.GetLowerBound();
-  const uint32_t group =
-      resource.GetSpaceID() == UINT_MAX ? 0u : resource.GetSpaceID();
-  const uint32_t count = declaration != nullptr && declaration->Count != 0
-                             ? declaration->Count
-                             : resource.GetRangeSize();
-  MetadataBindingFact *fact =
-      AddMetadataBinding(facts, name, group, binding, kind, count, stage);
-  if (fact != nullptr)
-    fact->RegisterClass = registerClass;
+  const uint32_t count =
+      resource.GetRangeSize() == UINT_MAX ? 0 : resource.GetRangeSize();
+  facts.Bindings.emplace_back();
+  auto *fact = &facts.Bindings.back();
+  fact->Name = name;
+  fact->Group = resource.GetSpaceID();
+  fact->Binding = binding;
+  fact->Type = uint32_t(kind);
+  fact->StageMask = MetadataStageBitFor(stage);
+  fact->Count = count;
+  fact->RegisterClass = registerClass;
+  fact->RegisterOrigin = uint32_t(declaration && declaration->HasRegister
+                                      ? wire::Origin::Explicit
+                                      : wire::Origin::Automatic);
+  fact->NativeId = resource.GetID();
+  fact->NativeType = uint32_t(resource.GetKind());
+  if (declaration)
+    fact->Dimensions = declaration->Dimensions;
+  if (fact->Dimensions.empty() && count != 1)
+    fact->Dimensions = {
+        uint32_t(count ? wire::ExtentKind::Fixed : wire::ExtentKind::Runtime),
+        count, Unknown};
+  fact->Access = wire::Read;
+  fact->KnownAccess = wire::Read | wire::Write;
   return fact;
 }
 
@@ -1817,22 +1800,28 @@ uint32_t DxilRootRangeClass(hlsl::DxilDescriptorRangeType type) noexcept {
   }
 }
 
-// Maps the author-declared root parameter visibility to wire stage bits.
-// Compute contracts always collapse to the compute stage bit.
-uint32_t RootVisibilityStageMask(hlsl::DxilShaderVisibility visibility,
-                                 ShaderStage stage) noexcept {
-  if (stage == ShaderStage::Compute)
-    return MetadataStageBitFor(ShaderStage::Compute);
+uint32_t
+RootVisibilityStageMask(hlsl::DxilShaderVisibility visibility) noexcept {
+  using V = hlsl::DxilShaderVisibility;
   switch (visibility) {
-  case hlsl::DxilShaderVisibility::Vertex:
-    return MetadataStageBitFor(ShaderStage::Vertex);
-  case hlsl::DxilShaderVisibility::Pixel:
-    return MetadataStageBitFor(ShaderStage::Pixel);
-  case hlsl::DxilShaderVisibility::All:
-    return MetadataStageBitFor(ShaderStage::Vertex) |
-           MetadataStageBitFor(ShaderStage::Pixel);
+  case V::Vertex:
+    return wire::StageBit(ShaderStage::Vertex);
+  case V::Pixel:
+    return wire::StageBit(ShaderStage::Pixel);
+  case V::Geometry:
+    return wire::StageBit(ShaderStage::Geometry);
+  case V::Hull:
+    return wire::StageBit(ShaderStage::Hull);
+  case V::Domain:
+    return wire::StageBit(ShaderStage::Domain);
+  case V::Amplification:
+    return wire::StageBit(ShaderStage::Amplification);
+  case V::Mesh:
+    return wire::StageBit(ShaderStage::Mesh);
+  case V::All:
+    return (1u << uint32_t(ShaderStage::Count)) - 1u;
   default:
-    return MetadataStageBitFor(stage);
+    return 0;
   }
 }
 
@@ -1906,6 +1895,9 @@ MetadataSamplerFromStatic(const hlsl::DxilStaticSamplerDesc &desc) {
   fact.BorderColor = borderColor(desc.BorderColor);
   fact.ReductionMode = reduction == 2u ? 1u : reduction == 3u ? 2u : 0u;
   fact.Flags = 0u;
+  fact.D3DFilter = uint32_t(desc.Filter);
+  fact.D3DBorderColor = uint32_t(desc.BorderColor);
+  fact.D3DMaxAnisotropy = desc.MaxAnisotropy;
   return fact;
 }
 
@@ -1953,8 +1945,13 @@ bool MetadataPolicyOverlaps(const MetadataPolicyParameter &lhs,
 void RadRayContractCollector::RecordRootSignature(
     const clang::FunctionDecl &decl,
     const clang::HLSLRootSignatureAttr &attribute) {
+  if (_syntaxOnly && _full)
+    return;
+  if (!_syntaxOnly && _stage == ShaderStage::Library &&
+      _target == RadRayDxcTarget::DXIL)
+    return; // Each library export has its own final serialized signature.
   const string source = attribute.getSignatureName().str();
-  if (_hasRootSignatureSource) {
+  if (_hasRootSignatureSource && _stage != ShaderStage::Library) {
     // Every stage compile of one Variant sees the whole translation unit, so
     // the policy has to be a single translation-unit fact for the lanes to
     // agree.
@@ -2004,6 +2001,11 @@ void RadRayContractCollector::RecordRootSignature(
     AddDiagnostic(2117, "[RootSignature] produced no decoded description");
     return;
   }
+  if (_stage == ShaderStage::Library) {
+    _entryRoots[decl.getNameAsString()].assign(serialized,
+                                               serialized + serializedSize);
+    return;
+  }
   if (!FlattenRootSignaturePolicy(*desc))
     return;
   _rootSignatureBytes.assign(serialized, serialized + serializedSize);
@@ -2042,7 +2044,7 @@ bool RadRayContractCollector::FlattenRootSignaturePolicy(
     for (uint32_t index = 0; index < numParameters; ++index) {
       const auto &parameter = parameters[index];
       const uint32_t stageMask =
-          RootVisibilityStageMask(parameter.ShaderVisibility, _stage);
+          RootVisibilityStageMask(parameter.ShaderVisibility);
       if (parameter.ParameterType ==
           hlsl::DxilRootParameterType::DescriptorTable) {
         for (uint32_t rangeIndex = 0;
@@ -2053,6 +2055,16 @@ bool RadRayContractCollector::FlattenRootSignaturePolicy(
           addRange(static_cast<uint32_t>(range.RangeType),
                    range.BaseShaderRegister, range.RegisterSpace,
                    range.NumDescriptors, stageMask);
+          if (!ok)
+            return;
+          auto &p = _policy.back();
+          p.ParameterIndex = index;
+          p.Visibility = uint32_t(parameter.ShaderVisibility);
+          p.RangeIndex = rangeIndex;
+          p.RangeOffset = range.OffsetInDescriptorsFromTableStart;
+          if constexpr (std::is_same_v<std::decay_t<decltype(range)>,
+                                       hlsl::DxilDescriptorRange1>)
+            p.Flags = uint32_t(range.Flags);
         }
         continue;
       }
@@ -2067,6 +2079,8 @@ bool RadRayContractCollector::FlattenRootSignaturePolicy(
         constants.RegisterCount = 1u;
         constants.StageMask = stageMask;
         constants.Num32BitValues = parameter.Constants.Num32BitValues;
+        constants.ParameterIndex = index;
+        constants.Visibility = uint32_t(parameter.ShaderVisibility);
         _policy.push_back(constants);
         continue;
       }
@@ -2087,6 +2101,11 @@ bool RadRayContractCollector::FlattenRootSignaturePolicy(
       descriptor.BaseRegister = parameter.Descriptor.ShaderRegister;
       descriptor.RegisterCount = 1u;
       descriptor.StageMask = stageMask;
+      descriptor.ParameterIndex = index;
+      descriptor.Visibility = uint32_t(parameter.ShaderVisibility);
+      if constexpr (std::is_same_v<std::decay_t<decltype(parameter)>,
+                                   hlsl::DxilRootParameter1>)
+        descriptor.Flags = uint32_t(parameter.Descriptor.Flags);
       _policy.push_back(descriptor);
     }
   };
@@ -2102,12 +2121,13 @@ bool RadRayContractCollector::FlattenRootSignaturePolicy(
           parameter.BaseRegister = sampler.ShaderRegister;
           parameter.RegisterCount = 1u;
           parameter.StageMask =
-              RootVisibilityStageMask(sampler.ShaderVisibility, _stage);
+              RootVisibilityStageMask(sampler.ShaderVisibility);
           // The whole static sampler table is published, referenced or not, so
           // the sampler index of a given slot does not depend on shader
           // liveness.
           parameter.SamplerIndex =
               static_cast<uint32_t>(_policySamplers.size());
+          parameter.Visibility = uint32_t(sampler.ShaderVisibility);
           _policySamplers.push_back(MetadataSamplerFromStatic(sampler));
           _policy.push_back(parameter);
         }
@@ -2128,349 +2148,488 @@ bool RadRayContractCollector::FlattenRootSignaturePolicy(
   // runtime would.
   for (size_t left = 0; left + 1 < _policy.size(); ++left)
     for (size_t right = left + 1; right < _policy.size(); ++right)
-      if (MetadataPolicyOverlaps(_policy[left], _policy[right])) {
+      if ((_policy[left].StageMask & _policy[right].StageMask) &&
+          MetadataPolicyOverlaps(_policy[left], _policy[right])) {
         AddDiagnostic(2104, "[RootSignature] covers the same register range "
                             "more than once");
-        return false;
+        return _full;
       }
   return ok;
 }
 
-const MetadataPolicyParameter *
-RadRayContractCollector::FindPolicyParameter(uint32_t registerClass,
-                                             uint32_t registerSpace,
-                                             uint32_t registerNumber) const {
-  for (const MetadataPolicyParameter &parameter : _policy)
-    if (MetadataPolicyCovers(parameter, registerClass, registerSpace,
-                             registerNumber))
-      return &parameter;
-  return nullptr;
+void ApplySourceInfo(MetadataBindingFact &b, const MetadataDeclarationFact &d) {
+  if (!d.UserType.empty()) {
+    b.UserType = d.UserType;
+    b.UserTypeOrigin = uint32_t(wire::Origin::Source);
+  }
+  b.Access |= d.Access;
+  b.KnownAccess |=
+      wire::GloballyCoherent | wire::ReorderCoherent | wire::RasterizerOrdered;
+  if (b.RegisterClass == Unknown)
+    b.RegisterClass =
+        MetadataRegisterNamespace(static_cast<MetadataBindingKind>(b.Type));
+  if (d.HasRegister) {
+    b.HasDeclarationRegister = 1;
+    b.DeclarationRegisterSpace = d.RegisterSpace;
+    b.DeclarationRegisterNumber = d.RegisterNumber;
+    b.RegisterOrigin = uint32_t(wire::Origin::Explicit);
+  }
+  if (d.Binding != Unknown && b.DescriptorBinding == Unknown) {
+    b.BindingOrigin = uint32_t(wire::Origin::Explicit);
+    b.DescriptorSet = d.Set;
+    b.DescriptorBinding = d.Binding;
+  }
+  if (d.Components != Unknown)
+    b.Components = d.Components;
+  if (d.SampleCount != Unknown)
+    b.SampleCount = d.SampleCount;
+  if (!b.ScalarKind)
+    b.ScalarKind = d.ScalarKind;
+  if (b.BitWidth == Unknown)
+    b.BitWidth = d.BitWidth;
+  if (d.UserType == "AppendStructuredBuffer")
+    b.Counter = uint32_t(wire::CounterKind::Append);
+  if (d.UserType == "ConsumeStructuredBuffer")
+    b.Counter = uint32_t(wire::CounterKind::Consume);
+  if (d.Kind == uint32_t(MetadataBindingKind::Sampler))
+    b.Comparison = d.UserType == "SamplerComparisonState";
 }
 
-void RadRayContractCollector::ApplyRootSignaturePolicy() {
-  const uint32_t stageBit = MetadataStageBitFor(_stage);
-  // Stamped before any policy work and on both lanes, so the cross-stage merge
-  // sees it whether or not a policy exists.
-  for (MetadataBindingFact &binding : _metadata.Bindings) {
-    const MetadataDeclarationFact *declaration = FindDeclaration(binding.Name);
-    if (declaration == nullptr || !declaration->HasRegister)
-      continue;
-    binding.HasDeclarationRegister = true;
-    binding.DeclarationRegisterSpace = declaration->RegisterSpace;
-    binding.DeclarationRegisterNumber = declaration->RegisterNumber;
-  }
-  if (!_hasRootSignature) {
-    // No policy: everything stays in a descriptor table and the lane's own
-    // observations are published unchanged. Push blocks still gain their
-    // declaration name, which is a translation-unit fact either way.
-    for (MetadataRootConstantFact &constants : _metadata.RootConstants) {
-      if (!constants.Name.empty())
-        continue;
-      for (const MetadataDeclarationFact &declaration : _declarations)
-        if (declaration.HasRegister &&
-            declaration.RegisterSpace == constants.RegisterSpace &&
-            declaration.RegisterNumber == constants.Register)
-          constants.Name = declaration.Name;
+void RadRayContractCollector::PublishRootSignatures() {
+  const bool dxil = _target == RadRayDxcTarget::DXIL;
+  const bool library = _stage == ShaderStage::Library;
+  if (library && !dxil) {
+    for (auto &e : _metadata.Entries) {
+      const auto it = _entryRoots.find(e.Name);
+      if (it != _entryRoots.end()) {
+        e.RootIndex = uint32_t(_metadata.Roots.size());
+        _metadata.Roots.push_back({e.Name, 0, 0, 0, it->second});
+      }
     }
-    return;
-  }
-
-  // The hash identifies the policy itself, so it is taken over the frontend's
-  // raw serialized bytes on both lanes even though only D3D ships a carrier.
-  _metadata.RootSignatureHash = _rootSignatureHash;
-  _metadata.HasRootSignature = true;
-  if (_target == RadRayDxcTarget::DXIL) {
-    // D3D's explicit topology lives in the serialized carrier, which stays the
-    // single authority for static samplers there.
+  } else if (_hasRootSignature) {
+    _metadata.RootSignatureHash = _rootSignatureHash;
+    _metadata.HasRootSignature = true;
     _metadata.SerializedRootSignature = _rootSignatureBytes;
-  } else {
-    // Vulkan builds its immutable samplers from the records instead.
-    _metadata.Samplers = _policySamplers;
+    _metadata.Roots.push_back({{}, 0, 0, 0, _rootSignatureBytes});
+    for (auto &entry : _metadata.Entries)
+      entry.RootIndex = 0;
   }
 
-  // What this lane actually observed as a push block, checked against the
-  // policy before the policy-derived records replace it.
-  const vector<MetadataRootConstantFact> observed = _metadata.RootConstants;
-  const vector<MetadataBindingFact> observedBindings = _metadata.Bindings;
-  _metadata.RootConstants.clear();
-
-  vector<MetadataBindingFact> bindings;
-  bindings.reserve(_metadata.Bindings.size());
-  for (MetadataBindingFact &binding : _metadata.Bindings) {
-    const MetadataDeclarationFact *declaration = FindDeclaration(binding.Name);
-    const MetadataPolicyParameter *parameter =
-        declaration != nullptr && declaration->HasRegister
-            ? FindPolicyParameter(binding.RegisterClass,
-                                  declaration->RegisterSpace,
-                                  declaration->RegisterNumber)
-            : nullptr;
-    if (parameter == nullptr) {
-      // The DXIL lane sees every resource the policy has to cover. A resource
-      // with no D3D register cannot be addressed by the policy at all, so on
-      // the SPIR-V lane it is target-only and stays in a descriptor table.
-      if (_target == RadRayDxcTarget::DXIL)
-        AddDiagnostic(2121,
-                      "resource '" + binding.Name +
-                          "' is not covered by the [RootSignature] policy");
-      bindings.push_back(std::move(binding));
+  // Preserve exact parameter/range order and raw D3D state alongside the
+  // portable sampler translation. Library signatures may be global or local.
+  for (uint32_t i = 0; i < _metadata.Roots.size(); ++i) {
+    auto &root = _metadata.Roots[i];
+    hlsl::RootSignatureHandle handle;
+    handle.LoadSerialized(root.Serialized.data(),
+                          uint32_t(root.Serialized.size()));
+    handle.Deserialize();
+    const auto *desc = handle.GetDesc();
+    if (!desc) {
+      AddDiagnostic(2117, "cannot decode serialized root signature");
       continue;
     }
-    if ((parameter->StageMask & stageBit) == 0u) {
-      AddDiagnostic(2123, "resource '" + binding.Name +
-                              "' is used by a stage the [RootSignature] policy "
-                              "does not make it visible to");
+    root.Version = uint32_t(desc->Version);
+    root.Flags = desc->Version == hlsl::DxilRootSignatureVersion::Version_1_1
+                     ? uint32_t(desc->Desc_1_1.Flags)
+                     : uint32_t(desc->Desc_1_0.Flags);
+    if (!dxil)
+      root.Serialized.clear();
+    if (library && !FlattenRootSignaturePolicy(*desc))
       continue;
+    const uint32_t base = uint32_t(_metadata.Samplers.size());
+    for (auto parameter : _policy) {
+      parameter.RootIndex = i;
+      if (parameter.SamplerIndex != Unknown)
+        parameter.SamplerIndex += base;
+      _metadata.Parameters.push_back(parameter);
     }
-    const MetadataPolicyKind kind =
-        static_cast<MetadataPolicyKind>(parameter->Kind);
-    const MetadataBindingKind bindingKind =
-        static_cast<MetadataBindingKind>(binding.Type);
-    if (kind == MetadataPolicyKind::RootConstants) {
-      // A push block is not a descriptor on either lane. The record itself is
-      // rebuilt from the policy below.
-      if (_target != RadRayDxcTarget::DXIL)
-        AddDiagnostic(2124, "resource '" + binding.Name +
-                                "' is root constants in the policy but a "
-                                "descriptor on the SPIR-V lane; it needs "
-                                "[[vk::push_constant]]");
-      continue;
-    }
-    if (kind == MetadataPolicyKind::StaticSampler) {
-      if (bindingKind != MetadataBindingKind::Sampler) {
-        AddDiagnostic(2122,
-                      "resource '" + binding.Name +
-                          "' is not a sampler but the policy places it in "
-                          "a static sampler slot");
-        continue;
-      }
-      // D3D keeps a static sampler inside the serialized carrier, so it owns no
-      // table slot; Vulkan binds it as an immutable sampler in the set.
-      if (_target == RadRayDxcTarget::DXIL) {
-        binding.Placement =
-            static_cast<uint32_t>(MetadataBindingPlacement::StaticSampler);
-      } else {
-        binding.Placement =
-            static_cast<uint32_t>(MetadataBindingPlacement::Table);
-        binding.SamplerIndex = parameter->SamplerIndex;
-      }
-      bindings.push_back(std::move(binding));
-      continue;
-    }
-    if (kind == MetadataPolicyKind::RootDescriptor) {
-      const bool addressable =
-          bindingKind == MetadataBindingKind::CBuffer ||
-          bindingKind == MetadataBindingKind::StructuredBuffer ||
-          bindingKind == MetadataBindingKind::RWStructuredBuffer ||
-          bindingKind == MetadataBindingKind::RawBuffer ||
-          bindingKind == MetadataBindingKind::RWRawBuffer;
-      if (!addressable || binding.Count != 1u) {
-        AddDiagnostic(2122, "resource '" + binding.Name +
-                                "' cannot be a root descriptor: only a single "
-                                "buffer or constant buffer can be bound by "
-                                "address");
-        continue;
-      }
-      binding.Placement =
-          static_cast<uint32_t>(MetadataBindingPlacement::RootDescriptor);
-      bindings.push_back(std::move(binding));
-      continue;
-    }
-    binding.Placement = static_cast<uint32_t>(MetadataBindingPlacement::Table);
-    bindings.push_back(std::move(binding));
+    _metadata.Samplers.insert(_metadata.Samplers.end(), _policySamplers.begin(),
+                              _policySamplers.end());
   }
-  _metadata.Bindings = std::move(bindings);
+}
 
-  for (const MetadataRootConstantFact &fact : observed) {
-    const MetadataPolicyParameter *parameter =
-        FindPolicyParameter(0u, fact.RegisterSpace, fact.Register);
-    if (parameter == nullptr ||
-        parameter->Kind !=
-            static_cast<uint32_t>(MetadataPolicyKind::RootConstants)) {
-      AddDiagnostic(2124,
-                    "push constant block at b" + std::to_string(fact.Register) +
-                        " space" + std::to_string(fact.RegisterSpace) +
-                        " is not declared as RootConstants by the policy");
-      continue;
-    }
-    if (fact.Size > parameter->Num32BitValues * 4u)
-      AddDiagnostic(2124, "push constant block at b" +
-                              std::to_string(fact.Register) + " space" +
-                              std::to_string(fact.RegisterSpace) +
-                              " is larger than the RootConstants the policy "
-                              "declares");
-  }
-
-  // DXIL preserves policy root constants even when unused. SPIR-V only
-  // publishes parameters observed in the current entry's active resources.
-  for (const MetadataPolicyParameter &parameter : _policy) {
-    if (parameter.Kind !=
-            static_cast<uint32_t>(MetadataPolicyKind::RootConstants) ||
-        (parameter.StageMask & stageBit) == 0u)
-      continue;
-    if (_target == RadRayDxcTarget::SPIRV) {
-      const bool activePush = std::any_of(
-          observed.begin(), observed.end(),
-          [&](const MetadataRootConstantFact &fact) {
-            return fact.RegisterSpace == parameter.RegisterSpace &&
-                   fact.Register == parameter.BaseRegister;
-          });
-      const bool activeBinding = std::any_of(
-          observedBindings.begin(), observedBindings.end(),
-          [&](const MetadataBindingFact &binding) {
-            return binding.RegisterClass == 0u &&
-                   binding.HasDeclarationRegister &&
-                   binding.DeclarationRegisterSpace == parameter.RegisterSpace &&
-                   binding.DeclarationRegisterNumber == parameter.BaseRegister;
-          });
-      if (!activePush && !activeBinding)
-        continue;
-    }
-    const MetadataDeclarationFact *declaration = nullptr;
-    for (const MetadataDeclarationFact &candidate : _declarations)
-      if (candidate.HasRegister &&
-          candidate.RegisterSpace == parameter.RegisterSpace &&
-          candidate.RegisterNumber == parameter.BaseRegister &&
-          candidate.Kind == static_cast<uint32_t>(MetadataBindingKind::CBuffer))
-        declaration = &candidate;
-    if (declaration == nullptr)
-      continue;
-    if (_target != RadRayDxcTarget::DXIL && !declaration->HasVkPushConstant) {
-      AddDiagnostic(2124, "'" + declaration->Name +
-                              "' is root constants in the policy, so it needs "
-                              "[[vk::push_constant]] to lower the same way on "
-                              "both targets");
-      continue;
-    }
-    MetadataRootConstantFact fact;
-    fact.Name = declaration->Name;
-    fact.RegisterSpace = parameter.RegisterSpace;
-    fact.Register = parameter.BaseRegister;
-    fact.Offset = 0u;
-    fact.Size = parameter.Num32BitValues * 4u;
-    fact.StageMask = stageBit;
-    fact.Flags = 0u;
-    for (const MetadataBindingFact &binding : observedBindings)
-      if (binding.RegisterClass == 0u && binding.HasDeclarationRegister &&
-          binding.DeclarationRegisterSpace == parameter.RegisterSpace &&
-          binding.DeclarationRegisterNumber == parameter.BaseRegister)
-        fact.TypeIndex = binding.TypeIndex;
-    for (const MetadataRootConstantFact &observedFact : observed)
-      if (observedFact.RegisterSpace == parameter.RegisterSpace &&
-          observedFact.Register == parameter.BaseRegister &&
-          observedFact.TypeIndex != kMetadataNoType) {
-        if (fact.TypeIndex != kMetadataNoType &&
-            fact.TypeIndex != observedFact.TypeIndex)
-          AddDiagnostic(2124, "root constant payload owner is inconsistent");
+// Final RDAT resources may be shared by several exports, each with a
+// different root signature. Resolve usage only after entry attribution.
+bool ResolveRootParameters(MetadataFacts &facts, bool dxil, bool full,
+                           vector<Diagnostic> &diagnostics) {
+  const size_t before = diagnostics.size();
+  const auto report = [&](uint32_t code, string message) {
+    diagnostics.push_back({code, std::move(message)});
+  };
+  vector<bool> placed(facts.Bindings.size());
+  vector<uint32_t> masks(facts.Bindings.size());
+  for (auto &use : facts.Uses) {
+    const auto &entry = facts.Entries[use.EntryIndex];
+    const uint32_t bit = MetadataStageBitFor(ShaderStage(entry.Stage));
+    const auto find = [&](uint32_t cls, uint32_t space, uint32_t reg) {
+      if (reg == Unknown || entry.RootIndex == Unknown)
+        return Unknown;
+      uint32_t fallback = Unknown;
+      for (uint32_t i = 0; i < facts.Parameters.size(); ++i) {
+        const auto &p = facts.Parameters[i];
+        if (p.RootIndex != entry.RootIndex ||
+            !MetadataPolicyCovers(p, cls, space, reg))
+          continue;
+        if (p.StageMask & bit)
+          return i;
+        fallback = i;
+      }
+      return fallback;
+    };
+    if (use.PushIndex != Unknown && entry.RootIndex != Unknown) {
+      auto &push = facts.RootConstants[use.PushIndex];
+      use.ParameterIndex = find(0, push.RegisterSpace, push.Register);
+      if (use.ParameterIndex == Unknown ||
+          facts.Parameters[use.ParameterIndex].Kind !=
+              uint32_t(MetadataPolicyKind::RootConstants))
+        report(2124, "push constant block '" + push.Name +
+                         "' is not declared as RootConstants by the policy");
+      else {
+        const auto &p = facts.Parameters[use.ParameterIndex];
+        if (!(p.StageMask & bit) || push.Size > p.Num32BitValues * 4u)
+          report(2124,
+                 "push constant block '" + push.Name +
+                     "' is outside the RootConstants range or visibility");
         else
-          fact.TypeIndex = observedFact.TypeIndex;
+          push.Flags = 0;
       }
-    _metadata.RootConstants.push_back(std::move(fact));
+      continue;
+    }
+    if (use.BindingIndex == Unknown)
+      continue;
+    auto &b = facts.Bindings[use.BindingIndex];
+    const uint32_t space = dxil ? b.Group : b.DeclarationRegisterSpace;
+    const uint32_t reg = dxil ? b.Binding : b.DeclarationRegisterNumber;
+    use.ParameterIndex = find(b.RegisterClass, space, reg);
+    uint32_t placement = uint32_t(MetadataBindingPlacement::Table);
+    if (use.ParameterIndex == Unknown) {
+      if (dxil && entry.RootIndex != Unknown)
+        report(2121, "resource '" + b.Name +
+                         "' is not covered by the [RootSignature] policy");
+    } else if (!(facts.Parameters[use.ParameterIndex].StageMask & bit)) {
+      report(2123, "resource '" + b.Name +
+                       "' is used by a stage the [RootSignature] policy "
+                       "does not make it visible to");
+    } else {
+      const auto &p = facts.Parameters[use.ParameterIndex];
+      const auto kind = MetadataBindingKind(b.Type);
+      switch (MetadataPolicyKind(p.Kind)) {
+      case MetadataPolicyKind::RootConstants:
+        if (!dxil) {
+          report(2124, "'" + b.Name +
+                           "' is root constants in the policy, so it needs "
+                           "[[vk::push_constant]] to lower the same way on "
+                           "both targets");
+        } else {
+          const uint32_t bytes = p.Num32BitValues * 4u;
+          if (b.Count != 1 || (b.TypeIndex != Unknown &&
+                               facts.Types[b.TypeIndex].Size > bytes)) {
+            report(2124, "constant buffer '" + b.Name +
+                             "' is outside the RootConstants range");
+            break;
+          }
+          auto it = std::find_if(
+              facts.RootConstants.begin(), facts.RootConstants.end(),
+              [&](const MetadataPushFact &push) {
+                return push.NativeId == b.NativeId && push.Size == bytes;
+              });
+          if (it == facts.RootConstants.end()) {
+            MetadataPushFact push;
+            push.Name = b.Name;
+            push.RegisterSpace = space;
+            push.Register = reg;
+            push.Size = bytes;
+            push.TypeIndex = b.TypeIndex;
+            push.NativeId = b.NativeId;
+            facts.RootConstants.push_back(std::move(push));
+            it = facts.RootConstants.end() - 1;
+          }
+          use.PushIndex = uint32_t(it - facts.RootConstants.begin());
+          use.BindingIndex = Unknown;
+          it->StageMask |= bit;
+          continue;
+        }
+        break;
+      case MetadataPolicyKind::StaticSampler:
+        if (kind != MetadataBindingKind::Sampler)
+          report(2122, "resource '" + b.Name +
+                           "' is not a sampler but the policy places it in a "
+                           "static sampler slot");
+        else {
+          if (dxil)
+            placement = uint32_t(MetadataBindingPlacement::StaticSampler);
+          use.SamplerIndex = p.SamplerIndex;
+        }
+        break;
+      case MetadataPolicyKind::RootDescriptor:
+        if (b.Count != 1 ||
+            (kind != MetadataBindingKind::CBuffer &&
+             kind != MetadataBindingKind::StructuredBuffer &&
+             kind != MetadataBindingKind::RWStructuredBuffer &&
+             kind != MetadataBindingKind::RawBuffer &&
+             kind != MetadataBindingKind::RWRawBuffer &&
+             kind != MetadataBindingKind::AccelerationStructure)) {
+          report(2122, "resource '" + b.Name +
+                           "' cannot be a root descriptor: only a single "
+                           "buffer or constant buffer can be bound by address");
+        } else
+          placement = uint32_t(MetadataBindingPlacement::RootDescriptor);
+        break;
+      case MetadataPolicyKind::Table:
+        if (p.RegisterCount != UINT_MAX &&
+            (!b.Count || uint64_t(reg) + b.Count >
+                             uint64_t(p.BaseRegister) + p.RegisterCount))
+          report(2121, "resource range '" + b.Name +
+                           "' exceeds the [RootSignature] descriptor range");
+        break;
+      }
+    }
+    if (!dxil && b.Type == uint32_t(MetadataBindingKind::CombinedImageSampler))
+      for (const auto &a : facts.Aliases)
+        if (a.BindingIndex == use.BindingIndex &&
+            a.Type == uint32_t(MetadataBindingKind::Sampler)) {
+          const auto id = find(a.RegisterClass, a.RegisterSpace, a.Register);
+          if (id != Unknown && (facts.Parameters[id].StageMask & bit))
+            use.SamplerIndex = facts.Parameters[id].SamplerIndex;
+        }
+    if (!placed[use.BindingIndex]) {
+      placed[use.BindingIndex] = true;
+      b.Placement = placement;
+      b.SamplerIndex = use.SamplerIndex;
+    } else {
+      if (b.Placement != placement)
+        b.Placement = Unknown;
+      if (b.SamplerIndex != use.SamplerIndex)
+        b.SamplerIndex = Unknown;
+    }
+    masks[use.BindingIndex] |= bit;
   }
+  if (dxil) {
+    // A cbuffer used exclusively as root constants no longer has a
+    // descriptor. Compact bindings and rebase only surviving uses.
+    uint32_t count = 0;
+    vector<uint32_t> indices(masks.size(), Unknown);
+    for (uint32_t i = 0; i < masks.size(); ++i) {
+      if (!masks[i])
+        continue;
+      if (i != count)
+        facts.Bindings[count] = std::move(facts.Bindings[i]);
+      facts.Bindings[count].StageMask = masks[i];
+      indices[i] = count++;
+    }
+    facts.Bindings.resize(count);
+    for (auto &use : facts.Uses)
+      if (use.BindingIndex != Unknown)
+        use.BindingIndex = indices[use.BindingIndex];
+  }
+  return full || diagnostics.size() == before;
 }
 
 void RadRayContractCollector::CollectDxilModule(llvm::Module &module) {
   hlsl::DxilModule &dxil = module.GetOrCreateDxilModule();
   // DxilCondenseResources already removed unused symbols and assigned bindings.
-  // Read the final table as-is, including resources used by createHandleFromBinding.
-  // The AST records which of these bindings were authored explicitly.
-  const auto requireExplicitBinding =
-      [&](const hlsl::DxilResourceBase &resource) -> bool {
-    const string name = resource.GetGlobalName();
-    const bool implicit = name == "$Globals" ||
-                          std::find(_dxilImplicitResourceNames.begin(),
-                                    _dxilImplicitResourceNames.end(),
-                                    name) != _dxilImplicitResourceNames.end();
-    if (!implicit)
-      if (resource.GetLowerBound() != UINT_MAX)
-        return true;
-    if (implicit)
-      AddDiagnostic(2111, "DXIL resource '" + name +
-                              "' is missing an explicit register() binding");
-    else
-      AddDiagnostic(2116, "DXIL live resource '" + name +
-                              "' has no assigned register");
-    return false;
+  // Read the final table as-is, including resources used by
+  // createHandleFromBinding. The AST records which of these bindings were
+  // authored explicitly.
+  const auto declaration = [&](const hlsl::DxilResourceBase &res) {
+    // DXIL can omit namespaces. Resolve explicit resources by class and
+    // register before trying a unique, implicitly bound declaration.
+    const MetadataDeclarationFact *implicit = nullptr;
+    bool ambiguous = false;
+    const string name = res.GetGlobalName();
+    for (const auto &d : _declarations) {
+      if (d.BaseName != name && d.Name != name)
+        continue;
+      if (d.Kind && MetadataRegisterNamespace(MetadataBindingKind(d.Kind)) !=
+                        DxilRegisterClass(res.GetClass()))
+        continue;
+      if (d.HasRegister && d.RegisterSpace == res.GetSpaceID() &&
+          d.RegisterNumber == res.GetLowerBound())
+        return &d;
+      if (!d.HasRegister) {
+        ambiguous |= implicit != nullptr;
+        implicit = &d;
+      }
+    }
+    return ambiguous ? nullptr : implicit;
   };
+  const auto requireExplicitBinding =
+      [&](const hlsl::DxilResourceBase &resource) {
+        if (_full)
+          return true;
+        const auto *source = declaration(resource);
+        const string name = resource.GetGlobalName();
+        if (!source || !source->HasRegister)
+          AddDiagnostic(2111,
+                        "DXIL resource '" + name +
+                            "' is missing an explicit register() binding");
+        else if (resource.GetLowerBound() == UINT_MAX)
+          AddDiagnostic(2116, "DXIL live resource '" + name +
+                                  "' has no assigned register");
+        else
+          return true;
+        return false;
+      };
+  DxilLayoutReader layout(dxil.GetTypeSystem(), module.getDataLayout(), _fields,
+                          _metadata);
   const auto addResource =
       [&](const hlsl::DxilResourceBase &resource) -> MetadataBindingFact * {
-    return AddDxilResourceFact(resource,
-                               FindDeclaration(resource.GetGlobalName()),
-                               _metadata, _stage, _diagnostics);
+    const auto *source = declaration(resource);
+    auto *binding = AddDxilResourceFact(resource, source, _metadata, _stage,
+                                        _diagnostics, _full);
+    if (binding && source)
+      ApplySourceInfo(*binding, *source);
+    return binding;
   };
   for (const auto &resource : dxil.GetCBuffers()) {
     if (!requireExplicitBinding(*resource))
       continue;
     MetadataBindingFact *fact = addResource(*resource);
-    const llvm::Type *resourceType = resource->GetHLSLType();
+    llvm::Type *resourceType = resource->GetHLSLType();
     if (resourceType != nullptr && resourceType->isPointerTy())
       resourceType = resourceType->getPointerElementType();
     while (const auto *array =
                llvm::dyn_cast_or_null<llvm::ArrayType>(resourceType))
       resourceType = array->getElementType();
+    bool unwrapped = false;
     if (const auto *wrapper =
             llvm::dyn_cast_or_null<llvm::StructType>(resourceType)) {
       if (wrapper->getNumElements() == 1 &&
-          llvm::isa<llvm::StructType>(wrapper->getElementType(0)))
+          llvm::isa<llvm::StructType>(wrapper->getElementType(0))) {
+        unwrapped = true;
         resourceType = wrapper->getElementType(0);
+      }
     }
-    const auto *type = llvm::dyn_cast_or_null<llvm::StructType>(resourceType);
+    auto *type = llvm::dyn_cast_or_null<llvm::StructType>(resourceType);
     const uint32_t typeIndex =
-        type == nullptr
-            ? kMetadataNoType
-            : CollectDxilTypeFacts(dxil.GetTypeSystem(), type, _metadata, _fields);
+        type == nullptr ? Unknown : layout.Struct(type, true);
     if (fact != nullptr) {
       fact->TypeIndex = typeIndex;
-      const uint64_t bytes = (uint64_t(resource->GetSize()) + 15u) & ~uint64_t(15u);
+      // Only top-level cbuffer variables have independent usage metadata.
+      // A single live ConstantBuffer<T> does not imply all members of T are
+      // read.
+      unsigned major = 0, minor = 0;
+      dxil.GetValidatorVersion(major, minor);
+      if (type && !unwrapped &&
+          hlsl::DXIL::CompareVersions(major, minor, 1, 5) >= 0)
+        if (const auto *ann = dxil.GetTypeSystem().GetStructAnnotation(type))
+          for (auto &field : _metadata.Types)
+            if (field.ParentIndex == typeIndex &&
+                field.Member < ann->GetNumFields())
+              field.CBufferUsed =
+                  type->getNumElements() < 2 ||
+                  ann->GetFieldAnnotation(field.Member).IsCBVarUsed();
+      const uint64_t bytes =
+          (uint64_t(resource->GetSize()) + 15u) & ~uint64_t(15u);
       if (bytes > UINT_MAX)
         _diagnostics.push_back({2107, "DXIL constant buffer size overflows"});
       else
         fact->BufferByteSize = static_cast<uint32_t>(bytes);
     }
-    if (fact != nullptr && typeIndex == kMetadataNoType)
+    if (fact != nullptr && typeIndex == Unknown)
       _diagnostics.push_back(
           {2107, "DXIL constant buffer has no valid root type metadata"});
   }
   for (const auto &resource : dxil.GetSamplers())
     if (requireExplicitBinding(*resource))
-      addResource(*resource);
-  for (const auto &resource : dxil.GetSRVs())
-    if (requireExplicitBinding(*resource))
-      addResource(*resource);
-  for (const auto &resource : dxil.GetUAVs())
-    if (requireExplicitBinding(*resource))
-      addResource(*resource);
+      if (auto *b = addResource(*resource))
+        b->Comparison = resource->IsCompSampler();
 
-  if (_stage == ShaderStage::Vertex) {
-    const hlsl::DxilSignature &input = dxil.GetInputSignature();
-    _metadata.VertexInputs.clear();
-    uint32_t fallbackLocation = 0;
-    for (const auto &element : input.GetElements()) {
-      const string semantic = element->GetSemanticName().str();
-      if (semantic.empty() ||
-          (semantic.size() >= 3 && semantic.compare(0, 3, "SV_") == 0))
-        continue;
-      const int startRow = element->GetStartRow();
-      const uint32_t location =
-          startRow < 0 ? fallbackLocation : static_cast<uint32_t>(startRow);
-      fallbackLocation = location + std::max(1u, element->GetRows());
-      uint32_t componentType = 0;
-      const hlsl::CompType component = element->GetCompType();
-      if (component.IsFloatTy())
-        componentType = 1;
-      else if (component.IsSIntTy())
-        componentType = 2;
-      else if (component.IsUIntTy())
-        componentType = 3;
-      if (componentType == 0)
-        continue;
-      const uint32_t rows = std::max(1u, element->GetRows());
-      const uint32_t columns = std::max(1u, element->GetCols());
-      for (uint32_t row = 0; row < rows; ++row)
-        _metadata.VertexInputs.push_back(
-            {semantic, element->GetSemanticStartIndex() + row, location + row,
-             componentType, columns, 0});
+  const auto bufferOrImage = [&](const hlsl::DxilResource &r) {
+    if (!requireExplicitBinding(r))
+      return;
+    auto *b = addResource(r);
+    if (!b)
+      return;
+    using RK = hlsl::DXIL::ResourceKind;
+    if (r.IsRW())
+      b->Access |= wire::Write;
+    if (r.IsGloballyCoherent())
+      b->Access |= wire::GloballyCoherent;
+    if (r.IsReorderCoherent())
+      b->Access |= wire::ReorderCoherent;
+    if (r.IsROV())
+      b->Access |= wire::RasterizerOrdered;
+    b->KnownAccess |= wire::GloballyCoherent | wire::ReorderCoherent |
+                      wire::RasterizerOrdered;
+    if (b->Counter == Unknown)
+      b->Counter = uint32_t(r.HasCounter() ? wire::CounterKind::Counter
+                                           : wire::CounterKind::None);
+    if (r.IsAnyTexture() || r.IsFeedbackTexture() || r.IsTypedBuffer()) {
+      b->Arrayed = r.IsArrayKind();
+      b->Multisampled =
+          r.GetKind() == RK::Texture2DMS || r.GetKind() == RK::Texture2DMSArray;
+      b->SampleCount = b->Multisampled
+                           ? (r.GetSampleCount() ? r.GetSampleCount() : Unknown)
+                           : 1;
+      b->Sampled = r.IsRW() ? 2 : 1;
+      b->Depth = Unknown;
+      b->ImageFormat = Unknown;
+      switch (r.GetKind()) {
+      case RK::Texture1D:
+      case RK::Texture1DArray:
+        b->Dimension = uint32_t(wire::Dimension::D1);
+        break;
+      case RK::Texture3D:
+        b->Dimension = uint32_t(wire::Dimension::D3);
+        break;
+      case RK::TextureCube:
+      case RK::TextureCubeArray:
+        b->Dimension = uint32_t(wire::Dimension::Cube);
+        break;
+      case RK::TypedBuffer:
+        b->Dimension = uint32_t(wire::Dimension::Buffer);
+        break;
+      default:
+        b->Dimension = uint32_t(wire::Dimension::D2);
+        break;
+      }
     }
-  }
+    if (r.IsFeedbackTexture())
+      b->FeedbackType = uint32_t(r.GetSamplerFeedbackType());
+    if (!r.GetCompType().IsInvalid()) {
+      b->ScalarKind = ScalarKindFromCompType(r.GetCompType());
+      b->NativeComponentType = uint32_t(r.GetCompType().GetKind());
+      b->BitWidth = r.GetCompType().GetSizeInBits();
+    }
+    if (r.IsStructuredBuffer() || r.IsRawBuffer())
+      b->ElementStride = r.IsRawBuffer() ? 4u : r.GetElementStride();
+    llvm::Type *ty = r.GetHLSLType();
+    if (!ty || !ty->isPointerTy())
+      return;
+    ty = ty->getPointerElementType();
+    while (ty->isArrayTy())
+      ty = ty->getArrayElementType();
+    auto *wrapper = llvm::dyn_cast<llvm::StructType>(ty);
+    if (!wrapper || !wrapper->getNumElements())
+      return;
+    if (r.IsStructuredBuffer() || r.IsTBuffer() ||
+        b->Type == uint32_t(MetadataBindingKind::TextureBuffer)) {
+      llvm::Type *element =
+          r.IsStructuredBuffer() || (wrapper->getNumElements() == 1 &&
+                                     wrapper->getElementType(0)->isStructTy())
+              ? wrapper->getElementType(0)
+              : wrapper;
+      b->TypeIndex = layout.Element(element, r.IsTBuffer(), *b);
+      auto &t = _metadata.Types[b->TypeIndex];
+      if (r.IsStructuredBuffer())
+        t.AllocationSize = b->ElementStride;
+      if (r.IsTBuffer())
+        b->BufferByteSize = t.AllocationSize;
+    } else if (r.IsTypedBuffer()) {
+      b->TypeIndex = layout.Element(wrapper->getElementType(0), false, *b);
+    }
+  };
+  for (const auto &resource : dxil.GetSRVs())
+    bufferOrImage(*resource);
+  for (const auto &resource : dxil.GetUAVs())
+    bufferOrImage(*resource);
+
+  CollectDxilEntries(
+      dxil, _metadata,
+      [&](llvm::Type *type, const hlsl::DxilFieldAnnotation *annotation) {
+        return layout.Element(type, false, {}, annotation);
+      });
 
   // The frontend already parsed the policy off the AST. Codegen serializes the
   // same attribute independently, so requiring the two blobs to match is what
@@ -2486,549 +2645,247 @@ void RadRayContractCollector::CollectDxilModule(llvm::Module &module) {
                     "DXIL emitted a RootSignature the frontend never saw");
     }
   }
-  ApplyRootSignaturePolicy();
+  AttachFieldDeclarations();
+  PublishRootSignatures();
 }
 
 #ifdef ENABLE_SPIRV_CODEGEN
-const clang::spirv::SpirvType *
-UnwrapSpirvPointer(const clang::spirv::SpirvType *type) {
-  // Instructions in a module that failed codegen may never have been lowered,
-  // so the SPIR-V type can legitimately be absent here.
-  if (const auto *pointer =
-          llvm::dyn_cast_or_null<clang::spirv::SpirvPointerType>(type))
-    return pointer->getPointeeType();
-  return type;
-}
-
-uint32_t SpirvTypeSize(const clang::spirv::SpirvType *type) {
-  type = UnwrapSpirvPointer(type);
-  if (type == nullptr)
-    return 0;
-  if (const auto *numerical = llvm::dyn_cast<clang::spirv::NumericalType>(type))
-    return std::max(1u, numerical->getBitwidth() / 8u);
-  if (llvm::isa<clang::spirv::BoolType>(type))
-    return 4;
-  if (const auto *vector = llvm::dyn_cast<clang::spirv::VectorType>(type))
-    return SpirvTypeSize(vector->getElementType()) * vector->getElementCount();
-  if (const auto *matrix = llvm::dyn_cast<clang::spirv::MatrixType>(type))
-    return SpirvTypeSize(matrix->getVecType()) * matrix->getVecCount();
-  if (const auto *array = llvm::dyn_cast<clang::spirv::ArrayType>(type))
-    return SpirvTypeSize(array->getElementType()) * array->getElementCount();
-  if (const auto *runtimeArray =
-          llvm::dyn_cast<clang::spirv::RuntimeArrayType>(type))
-    return runtimeArray->getStride().hasValue()
-               ? runtimeArray->getStride().getValue()
-               : SpirvTypeSize(runtimeArray->getElementType());
-  if (const auto *structure = llvm::dyn_cast<clang::spirv::StructType>(type)) {
-    uint32_t size = 0;
-    for (const auto &field : structure->getFields()) {
-      const uint32_t offset =
-          field.offset.hasValue() ? field.offset.getValue() : size;
-      const uint32_t fieldSize = field.sizeInBytes.hasValue()
-                                     ? field.sizeInBytes.getValue()
-                                     : SpirvTypeSize(field.type);
-      size = std::max(size, offset + fieldSize);
-    }
-    return size;
-  }
-  return 0;
-}
-
-string SpirvStructName(const clang::spirv::StructType *structure) {
-  string name = structure->getStructName().str();
-  for (const string_view prefix :
-       {string_view{"type.ConstantBuffer."}, string_view{"type."}}) {
-    if (name.compare(0, prefix.size(), prefix) == 0) {
-      name.erase(0, prefix.size());
-      break;
-    }
-  }
-  return name;
-}
-
-uint32_t ScalarKindFromSpirvType(const clang::spirv::SpirvType *type) noexcept {
-  if (type == nullptr)
-    return kMetadataScalarNone;
-  if (llvm::isa<clang::spirv::BoolType>(type))
-    return kMetadataScalarBool;
-  if (llvm::isa<clang::spirv::FloatType>(type))
-    return kMetadataScalarFloat;
-  if (const auto *integer = llvm::dyn_cast<clang::spirv::IntegerType>(type))
-    return integer->isSignedInt() ? kMetadataScalarSint : kMetadataScalarUint;
-  return kMetadataScalarNone;
-}
-
-TypeShape SpirvTypeShape(const clang::spirv::SpirvType *type,
-                         llvm::Optional<bool> isRowMajor) noexcept {
-  TypeShape shape;
-  type = UnwrapSpirvPointer(type);
-  if (const auto *array = llvm::dyn_cast_or_null<clang::spirv::ArrayType>(type))
-    type = array->getElementType();
-  else if (const auto *runtimeArray =
-               llvm::dyn_cast_or_null<clang::spirv::RuntimeArrayType>(type))
-    type = runtimeArray->getElementType();
-  if (const auto *matrix =
-          llvm::dyn_cast_or_null<clang::spirv::MatrixType>(type)) {
-    shape.RowCount = matrix->numCols();
-    shape.ColumnCount = matrix->numRows();
-    // SPIR-V RowMajor is the memory decoration, which is inverted relative to
-    // HLSL authoring: default column_major lands as SPIR-V RowMajor. Persist
-    // the HLSL majorness so both lanes describe the same CPU/GPU POD layout.
-    if (isRowMajor.hasValue() && !isRowMajor.getValue())
-      shape.Flags = kMetadataTypeFlagRowMajor;
-    shape.ScalarKind = ScalarKindFromSpirvType(matrix->getElementType());
-    return shape;
-  }
-  if (const auto *vector =
-          llvm::dyn_cast_or_null<clang::spirv::VectorType>(type)) {
-    shape.RowCount = 1u;
-    shape.ColumnCount = vector->getElementCount();
-    shape.ScalarKind = ScalarKindFromSpirvType(vector->getElementType());
-    return shape;
-  }
-  if (type != nullptr && !llvm::isa<clang::spirv::StructType>(type))
-    shape.ScalarKind = ScalarKindFromSpirvType(type);
-  return shape;
-}
-
-uint32_t CollectSpirvStructFacts(const clang::spirv::StructType *structure,
-                                 MetadataFacts &facts) {
-  if (structure == nullptr)
-    return kMetadataNoType;
-  const auto existing =
-      std::find_if(facts.Types.begin(), facts.Types.end(),
-                   [&](const MetadataTypeFact &fact) noexcept {
-                     return fact.ParentIndex == kMetadataNoParent &&
-                            fact.Kind == 4u &&
-                            fact.Name == SpirvStructName(structure);
-                   });
-  if (existing != facts.Types.end())
-    return static_cast<uint32_t>(existing - facts.Types.begin());
-  for (const auto &field : structure->getFields()) {
-    const clang::spirv::SpirvType *fieldType = UnwrapSpirvPointer(field.type);
-    if (const auto *array = llvm::dyn_cast<clang::spirv::ArrayType>(fieldType))
-      fieldType = array->getElementType();
-    else if (const auto *runtimeArray =
-                 llvm::dyn_cast<clang::spirv::RuntimeArrayType>(fieldType))
-      fieldType = runtimeArray->getElementType();
-    CollectSpirvStructFacts(llvm::dyn_cast<clang::spirv::StructType>(fieldType),
-                            facts);
-  }
-  const uint32_t parentIndex = static_cast<uint32_t>(facts.Types.size());
-  const uint32_t size = SpirvTypeSize(structure);
-  facts.Types.push_back({SpirvStructName(structure),
-                         kMetadataNoParent,
-                         4u,
-                         1u,
-                         0u,
-                         size,
-                         size,
-                         0u,
-                         kMetadataNoType,
-                         {}});
-  const auto fields = structure->getFields();
-  for (size_t fieldIndex = 0; fieldIndex < fields.size(); ++fieldIndex) {
-    const auto &field = fields[fieldIndex];
-    const clang::spirv::SpirvType *fieldType = field.type;
-    MetadataTypeFact fact;
-    fact.Name = field.name;
-    fact.ParentIndex = parentIndex;
-    fact.Offset = field.offset.hasValue() ? field.offset.getValue() : 0;
-    const auto *array = llvm::dyn_cast<clang::spirv::ArrayType>(fieldType);
-    const auto *element = array != nullptr ? array->getElementType() : fieldType;
-    if (llvm::isa<clang::spirv::ArrayType>(element) ||
-        llvm::isa<clang::spirv::RuntimeArrayType>(element))
-      return kMetadataNoType;
-    if (const auto *nested = llvm::dyn_cast<clang::spirv::StructType>(element)) {
-      fact.ElementKind = 4u;
-      fact.UnderlyingType = SpirvStructName(nested);
-      const auto found = std::find_if(facts.Types.begin(), facts.Types.end(),
-          [&](const MetadataTypeFact &candidate) {
-            return candidate.ParentIndex == kMetadataNoParent && candidate.Name == fact.UnderlyingType;
-          });
-      if (found == facts.Types.end())
-        return kMetadataNoType;
-      fact.ElementSize = found->Size;
-      fact.RowCount = fact.ColumnCount = 0;
-    } else {
-      ApplyTypeShape(fact, SpirvTypeShape(element, field.isRowMajor));
-      const clang::spirv::SpirvType *scalar = element;
-      if (const auto *matrix = llvm::dyn_cast<clang::spirv::MatrixType>(element)) {
-        fact.ElementKind = 3u;
-        scalar = matrix->getElementType();
-        if (!field.matrixStride.hasValue() || fact.RowCount < 2 || fact.RowCount > 4 ||
-            fact.ColumnCount < 2 || fact.ColumnCount > 4 || fact.ScalarKind != kMetadataScalarFloat)
-          return kMetadataNoType;
-        fact.MatrixStride = field.matrixStride.getValue();
-        const bool rowMajor = (fact.Flags & kMetadataTypeFlagRowMajor) != 0;
-        const uint32_t major = rowMajor ? fact.RowCount : fact.ColumnCount;
-        const uint32_t minor = rowMajor ? fact.ColumnCount : fact.RowCount;
-        fact.ElementSize = (major - 1) * fact.MatrixStride + minor * 4;
-      } else if (const auto *vector = llvm::dyn_cast<clang::spirv::VectorType>(element)) {
-        fact.ElementKind = 2u;
-        scalar = vector->getElementType();
-        fact.ElementSize = fact.ColumnCount * 4;
-      } else {
-        fact.ElementKind = 1u;
-        fact.ElementSize = 4;
-      }
-      const auto *number = llvm::dyn_cast<clang::spirv::NumericalType>(scalar);
-      if (number == nullptr || number->getBitwidth() != 32)
-        return kMetadataNoType;
-    }
-    fact.Kind = array != nullptr ? 5u : fact.ElementKind;
-    fact.ElementCount = array != nullptr ? array->getElementCount() : 1u;
-    if (fact.ElementCount == 0)
-      return kMetadataNoType;
-    if (array != nullptr) {
-      if (!array->getStride().hasValue())
-        return kMetadataNoType;
-      fact.Stride = array->getStride().getValue();
-      if (fact.Stride < fact.ElementSize)
-        return kMetadataNoType;
-    }
-    const uint64_t span = uint64_t(fact.ElementCount - 1) * fact.Stride + fact.ElementSize;
-    if (span == 0 || span > UINT_MAX || uint64_t(fact.Offset) + span > size)
-      return kMetadataNoType;
-    fact.Size = static_cast<uint32_t>(span);
-    facts.Types.push_back(std::move(fact));
-  }
-  auto &rootFact = facts.Types[parentIndex];
-  rootFact.Size = 0;
-  for (size_t child = parentIndex + 1; child < facts.Types.size(); ++child)
-    rootFact.Size = std::max(rootFact.Size, facts.Types[child].Offset + facts.Types[child].Size);
-  rootFact.ElementSize = rootFact.Size;
-  rootFact.ElementKind = 4u;
-  rootFact.Stride = 0;
-  rootFact.RowCount = rootFact.ColumnCount = 0;
-  if (!ResolveMetadataTypeIndices(facts.Types))
-    return kMetadataNoType;
-  return parentIndex;
-}
-
-// The final stage-IO location is only decided during module finalization, so
-// the wire fact has to be read back from the emitted decorations rather than
-// recomputed from the AST declaration order.
-void RadRayContractCollector::CollectSpirvVertexInputs(
-    clang::spirv::SpirvEmitter &emitter) {
-  clang::spirv::SpirvModule *module = emitter.getSpirvBuilder().getModule();
-  if (module == nullptr)
+void RadRayContractCollector::CollectSpirvAction(
+    clang::EmitSpirvAction &action) {
+  auto *emitter = action.getSpirvEmitter();
+  if (!emitter || emitter->getDiagnosticsEngine().hasErrorOccurred())
     return;
-
-  vector<std::pair<clang::spirv::SpirvInstruction *, uint32_t>> locations;
-  for (clang::spirv::SpirvDecoration *decoration :
-       module->getDecorationsForRadRay()) {
-    if (decoration == nullptr ||
-        decoration->getDecoration() != spv::Decoration::Location ||
-        decoration->getParams().empty())
+  auto *module = emitter->getSpirvBuilder().getModule();
+  if (!module)
+    return;
+  // Never derive liveness from this pre-legalization IR. All pointers are
+  // borrowed until this callback returns, so copy only source associations.
+  using namespace clang::spirv;
+  vector<const SpirvType *> pending;
+  for (auto *var : module->getVariables())
+    pending.push_back(var->getResultType());
+  std::set<const SpirvType *> visited;
+  while (!pending.empty()) {
+    const auto *type = pending.back();
+    pending.pop_back();
+    if (!type || !visited.insert(type).second)
       continue;
-    locations.emplace_back(decoration->getTarget(),
-                           decoration->getParams().front());
-  }
-
-  _metadata.VertexInputs.clear();
-  for (const clang::spirv::StageVar &stageVar :
-       emitter.getDeclResultIdMapper().getStageVarsForRadRay()) {
-    if (stageVar.isSpirvBuitin() ||
-        stageVar.getStorageClass() != spv::StorageClass::Input)
-      continue;
-    const hlsl::SigPoint *sigPoint = stageVar.getSigPoint();
-    if (sigPoint == nullptr ||
-        sigPoint->GetKind() != hlsl::DXIL::SigPointKind::VSIn)
-      continue;
-    clang::spirv::SpirvVariable *instruction = stageVar.getSpirvInstr();
-    if (instruction == nullptr)
-      continue;
-    const clang::spirv::SemanticInfo &semanticInfo = stageVar.getSemanticInfo();
-    string semantic = semanticInfo.name.str();
-    if (semantic.empty() ||
-        (semantic.size() >= 3 && semantic.compare(0, 3, "SV_") == 0))
-      continue;
-
-    const auto location = std::find_if(
-        locations.begin(), locations.end(),
-        [&](const std::pair<clang::spirv::SpirvInstruction *, uint32_t>
-                &value) noexcept { return value.first == instruction; });
-    if (location == locations.end()) {
-      AddDiagnostic(2114, "SPIR-V vertex input '" + semantic +
-                              "' has no Location decoration");
-      continue;
+    if (const auto *p = llvm::dyn_cast<SpirvPointerType>(type))
+      pending.push_back(p->getPointeeType());
+    else if (const auto *a = llvm::dyn_cast<ArrayType>(type))
+      pending.push_back(a->getElementType());
+    else if (const auto *a = llvm::dyn_cast<RuntimeArrayType>(type))
+      pending.push_back(a->getElementType());
+    else if (const auto *s = llvm::dyn_cast<StructType>(type)) {
+      for (const auto &f : s->getFields()) {
+        pending.push_back(f.type);
+        if (f.bitfield)
+          _bitFields[{s->getStructName().str(), f.fieldIndex}].push_back(
+              {f.name, f.bitfield->offsetInBits, f.bitfield->sizeInBits});
+      }
     }
-
-    const clang::spirv::SpirvType *valueType =
-        UnwrapSpirvPointer(instruction->getResultType());
-    uint32_t componentCount = 1;
-    uint32_t semanticRows = 1;
-    uint32_t locationStride = 1;
-    if (const auto *matrix =
-            llvm::dyn_cast_or_null<clang::spirv::MatrixType>(valueType)) {
-      unsigned int rowCount = 0;
-      unsigned int columnCount = 0;
-      hlsl::GetHLSLMatRowColCount(stageVar.getAstType(), rowCount, columnCount);
-      if (rowCount == 0 || columnCount == 0) {
-        AddDiagnostic(2115, "SPIR-V vertex input '" + semantic +
-                                "' has invalid matrix dimensions");
+  }
+  const auto &mapper = emitter->getDeclResultIdMapper();
+  for (const auto &r : mapper.getResourceVarsForRadRay()) {
+    const auto *v = r.getSpirvInstr();
+    if (!v || v->getDescriptorSetNo() < 0 || v->getBindingNo() < 0)
+      continue;
+    const auto *decl =
+        llvm::dyn_cast_or_null<clang::NamedDecl>(r.getDeclaration());
+    _slots.push_back(
+        {decl ? decl->getQualifiedNameAsString() : string{},
+         v->getDebugName().str(), uint32_t(v->getDescriptorSetNo()),
+         uint32_t(v->getBindingNo()), r.isCounter(),
+         decl &&
+             (r.isResourceDescriptorHeap() || r.isSamplerDescriptorHeap())});
+  }
+  for (const auto &stageVar : mapper.getStageVarsForRadRay()) {
+    const auto *v = stageVar.getSpirvInstr();
+    const auto &semantic = stageVar.getSemanticInfo();
+    if (!v || semantic.name.empty())
+      continue;
+    SourceSemantic hint{stageVar.getEntryPoint()
+                            ? stageVar.getEntryPoint()->getFunctionName().str()
+                            : string{},
+                        v->getDebugName().str(),
+                        semantic.name.str(),
+                        uint32_t(stageVar.getStorageClass()),
+                        Unknown,
+                        0,
+                        0,
+                        NotApplicable,
+                        semantic.index};
+    for (auto *d : module->getDecorationsForRadRay()) {
+      if (!d || d->getTarget() != v || d->getParams().empty())
         continue;
+      const auto value = d->getParams().front();
+      switch (d->getDecoration()) {
+      case spv::Decoration::Location:
+        hint.Location = value;
+        break;
+      case spv::Decoration::Component:
+        hint.Component = value;
+        break;
+      case spv::Decoration::Index:
+        hint.Index = value;
+        break;
+      case spv::Decoration::BuiltIn:
+        hint.Builtin = value;
+        break;
+      default:
+        break;
       }
-      semanticRows = rowCount;
-      componentCount = columnCount;
-      const uint32_t locationCount = stageVar.getLocationCount();
-      locationStride = std::max(1u, locationCount / semanticRows);
-      valueType = matrix->getElementType();
-    } else if (const auto *vector =
-                   llvm::dyn_cast_or_null<clang::spirv::VectorType>(
-                       valueType)) {
-      componentCount = vector->getElementCount();
-      valueType = vector->getElementType();
     }
-    uint32_t componentType = 0;
-    if (llvm::dyn_cast_or_null<clang::spirv::FloatType>(valueType) != nullptr)
-      componentType = 1;
-    else if (const auto *integer =
-                 llvm::dyn_cast_or_null<clang::spirv::IntegerType>(valueType))
-      componentType = integer->isSignedInt() ? 2u : 3u;
-    if (componentType == 0) {
-      AddDiagnostic(2115, "SPIR-V vertex input '" + semantic +
-                              "' uses a type that cannot be described on the "
-                              "wire");
-      continue;
+    for (uint32_t k = 0; k < std::max(1u, stageVar.getLocationCount()); ++k) {
+      _semantics.push_back(hint);
+      ++hint.SemanticIndex;
+      if (hint.Location != Unknown)
+        ++hint.Location;
     }
-
-    for (uint32_t row = 0; row < semanticRows; ++row)
-      _metadata.VertexInputs.push_back({semantic, semanticInfo.index + row,
-                                        location->second + row * locationStride,
-                                        componentType, componentCount, 0});
   }
 }
 
-// Coarse family of a logical kind. A structured and a raw buffer lower to the
-// same SPIR-V storage buffer, so the declaration decides between them and the
-// lowered shape only has to agree on the family.
-uint32_t MetadataKindFamily(MetadataBindingKind kind) noexcept {
-  switch (kind) {
-  case MetadataBindingKind::CBuffer:
-    return 1;
-  case MetadataBindingKind::TypedBuffer:
-    return 2;
-  case MetadataBindingKind::RWTypedBuffer:
-    return 3;
-  case MetadataBindingKind::StructuredBuffer:
-  case MetadataBindingKind::RawBuffer:
-    return 4;
-  case MetadataBindingKind::RWStructuredBuffer:
-  case MetadataBindingKind::RWRawBuffer:
-    return 5;
-  case MetadataBindingKind::InputAttachment: return 9;
-  case MetadataBindingKind::Texture:
-    return 6;
-  case MetadataBindingKind::RWTexture:
-    return 7;
-  case MetadataBindingKind::Sampler:
-    return 8;
-  case MetadataBindingKind::Unknown:
-    break;
+bool RadRayContractCollector::FinishSpirv(const vector<uint8_t> &bytes,
+                                          uint32_t environment) {
+  string error;
+  const auto stage = _stage == ShaderStage::Library ? ShaderStage::All : _stage;
+  if (!ReflectSpirv(bytes, stage, _selected, {}, environment, _metadata, error,
+                    _bitFields)) {
+    AddDiagnostic(2130,
+                  error.empty() ? "cannot reflect emitted SPIR-V" : error);
+    return false;
   }
-  return 0;
-}
-
-void RadRayContractCollector::CollectSpirvAction(clang::EmitSpirvAction &action,
-                                                 string_view entryPointName) {
-  clang::spirv::SpirvEmitter *emitter = action.getSpirvEmitter();
-  if (emitter == nullptr || emitter->getSpirvBuilder().getModule() == nullptr)
-    return;
-  // The observer hook fires even when SPIR-V codegen has already failed, and a
-  // half-built module has instructions whose types were never lowered. DXC's
-  // own error is authoritative here, so collecting from the wreckage would only
-  // trade a real diagnostic for a crash.
-  if (emitter->getDiagnosticsEngine().hasErrorOccurred())
-    return;
-  clang::spirv::SpirvModule *module = emitter->getSpirvBuilder().getModule();
-
-  vector<clang::spirv::SpirvVariable *> activeResources;
-  if (!entryPointName.empty()) {
-    RadRaySpirvEntryPointFinder entryFinder(entryPointName);
-    entryFinder.TraverseDecl(emitter->getASTContext().getTranslationUnitDecl());
-    // Without the entry point the reachability filter degrades to "every
-    // resource in the translation unit", which silently widens the contract.
-    if (entryFinder.EntryPoint() == nullptr) {
-      AddDiagnostic(2112, "SPIR-V entry point '" + string(entryPointName) +
-                              "' was not found in the compiled module");
-      return;
-    }
-    RadRaySpirvResourceUseVisitor resourceVisitor(
-        emitter->getDeclResultIdMapper(), activeResources);
-    resourceVisitor.TraverseEntry(entryFinder.EntryPoint());
-  }
-  for (clang::spirv::SpirvVariableLike *variableLike : module->getVariables()) {
-    auto *variable = llvm::dyn_cast<clang::spirv::SpirvVariable>(variableLike);
-    if (variable == nullptr)
-      continue;
-    const clang::spirv::SpirvType *valueType =
-        UnwrapSpirvPointer(variable->getResultType());
-    uint32_t count = 1;
-    while (const auto *array =
-               llvm::dyn_cast<clang::spirv::ArrayType>(valueType)) {
-      count *= array->getElementCount();
-      valueType = array->getElementType();
-    }
-    const bool pushConstant =
-        variable->getStorageClass() == spv::StorageClass::PushConstant;
-    if (!entryPointName.empty() &&
-        std::find(activeResources.begin(), activeResources.end(), variable) ==
-            activeResources.end())
-      continue;
-    const uint32_t stageMask = MetadataStageBitFor(_stage);
-    const string variableName = variable->getDebugName().str();
-    const MetadataDeclarationFact *declaration = FindDeclaration(variableName);
-    if (pushConstant) {
-      const uint32_t size = SpirvTypeSize(valueType);
-      const auto *structure =
-          llvm::dyn_cast<clang::spirv::StructType>(valueType);
-      const uint32_t typeIndex = CollectSpirvStructFacts(structure, _metadata);
-      if (declaration == nullptr || !declaration->HasRegister) {
-        AddDiagnostic(2120, "push constant block '" + variableName +
-                                "' needs a register() annotation to be placed "
-                                "on both targets");
-      } else if (!_sawPushConstant) {
-        MetadataRootConstantFact fact;
-        fact.Name = declaration->Name;
-        fact.RegisterSpace = declaration->RegisterSpace;
-        fact.Register = declaration->RegisterNumber;
-        fact.Offset = 0u;
-        fact.Size = size;
-        fact.StageMask = stageMask;
-        fact.Flags = 1u;
-        fact.TypeIndex = typeIndex;
-        _metadata.RootConstants.push_back(std::move(fact));
-        _sawPushConstant = true;
-        if (typeIndex == kMetadataNoType)
-          _diagnostics.push_back(
-              {2107, "SPIR-V push constant has no valid root type metadata"});
-      } else {
-        _diagnostics.push_back(
-            {2103, "SPIR-V source contains multiple push constant blocks"});
+  for (uint32_t index = 0; index < _metadata.Entries.size(); ++index) {
+    auto it = _entryProperties.find(_metadata.Entries[index].Name);
+    if (it != _entryProperties.end())
+      for (auto &p : it->second) {
+        p.EntryIndex = index;
+        _metadata.Properties.push_back(std::move(p));
       }
-      continue;
+  }
+  for (auto &sig : _metadata.Signatures) {
+    const auto &entry = _metadata.Entries[sig.EntryIndex];
+    const SourceSemantic *match = nullptr;
+    for (const auto &s : _semantics) {
+      if (sig.StorageClass != s.Storage || sig.Location != s.Location ||
+          sig.Component != s.Component || sig.Index != s.Index ||
+          sig.BuiltIn != s.Builtin)
+        continue;
+      if (!s.Entry.empty() && s.Entry != entry.Name &&
+          _metadata.Entries.size() > 1 && sig.Name != s.Name)
+        continue;
+      if (match && match->Entry == entry.Name)
+        continue;
+      match = &s;
     }
-
-    // The logical kind comes from the declaration; the SPIR-V shape is only the
-    // cross-check that the lowering landed in the same family.
-    MetadataBindingKind lowered = MetadataBindingKind::Unknown;
-    bool isBinding = variable->hasBinding();
-    if (clang::spirv::SpirvType::isSubpassInput(valueType) || clang::spirv::SpirvType::isSubpassInputMS(valueType))
-      lowered = MetadataBindingKind::InputAttachment;
-    else if (clang::spirv::SpirvType::isSampler(valueType))
-      lowered = MetadataBindingKind::Sampler;
-    else if (clang::spirv::SpirvType::isRWTexture(valueType))
-      lowered = MetadataBindingKind::RWTexture;
-    else if (clang::spirv::SpirvType::isTexture(valueType))
-      lowered = MetadataBindingKind::Texture;
-    else if (clang::spirv::SpirvType::isRWBuffer(valueType))
-      lowered = MetadataBindingKind::RWTypedBuffer;
-    else if (clang::spirv::SpirvType::isBuffer(valueType))
-      lowered = MetadataBindingKind::TypedBuffer;
-    else if (llvm::isa<clang::spirv::StructType>(valueType)) {
-      const auto *structure = llvm::cast<clang::spirv::StructType>(valueType);
-      if (structure->getInterfaceType() ==
-              clang::spirv::StructInterfaceType::StorageBuffer &&
-          (variable->getStorageClass() == spv::StorageClass::Uniform ||
-           variable->getStorageClass() == spv::StorageClass::StorageBuffer))
-        lowered = structure->isReadOnly()
-                      ? MetadataBindingKind::StructuredBuffer
-                      : MetadataBindingKind::RWStructuredBuffer;
-      else if (structure->getInterfaceType() ==
-                   clang::spirv::StructInterfaceType::UniformBuffer &&
-               variable->getStorageClass() == spv::StorageClass::Uniform)
-        lowered = MetadataBindingKind::CBuffer;
-      else
-        isBinding = false;
-    } else
-      isBinding = false;
-    if (!isBinding)
-      continue;
-    const MetadataBindingKind bindingKind =
-        declaration != nullptr
-            ? static_cast<MetadataBindingKind>(declaration->Kind)
-            : lowered;
-    if (bindingKind == MetadataBindingKind::Unknown) {
-      AddDiagnostic(2118, "resource '" + variableName +
-                              "' has a declaration type outside the RadRay "
-                              "shader contract");
-      continue;
+    if (match) {
+      sig.Semantic = match->Semantic;
+      sig.SemanticIndex = match->SemanticIndex;
+      sig.SemanticOrigin = uint32_t(wire::Origin::Source);
     }
-    if (lowered != MetadataBindingKind::Unknown &&
-        MetadataKindFamily(lowered) != MetadataKindFamily(bindingKind)) {
-      AddDiagnostic(2119, "resource '" + variableName +
-                              "' logical kind disagrees with its SPIR-V "
-                              "lowering");
-      continue;
+  }
+  std::map<string, uint32_t> owners, counters;
+  for (uint32_t i = 0; i < _metadata.Bindings.size(); ++i) {
+    auto &b = _metadata.Bindings[i];
+    const SourceSlot *slot = nullptr;
+    for (const auto &s : _slots)
+      if (s.Set == b.Group && s.Binding == b.Binding &&
+          (!slot || s.NativeName == b.Name))
+        slot = &s;
+    const auto *source = slot ? FindDeclaration(slot->Name) : nullptr;
+    if (!source)
+      source = FindDeclaration(b.Name);
+    const bool combined =
+        b.Type == uint32_t(MetadataBindingKind::CombinedImageSampler);
+    for (const auto &d : _declarations) {
+      if (d.Set != b.Group || d.Binding != b.Binding)
+        continue;
+      if (combined && d.Combined) {
+        _metadata.Aliases.push_back(
+            {i, d.Name, d.Kind,
+             MetadataRegisterNamespace(
+                 static_cast<MetadataBindingKind>(d.Kind)),
+             d.HasRegister ? d.RegisterSpace : Unknown,
+             d.HasRegister ? d.RegisterNumber : Unknown});
+        if (d.Kind == uint32_t(MetadataBindingKind::Sampler)) {
+          b.Comparison = d.UserType == "SamplerComparisonState";
+          continue;
+        }
+      }
+      if (!source || d.Name == b.Name || d.BaseName == b.Name ||
+          (combined && d.Combined))
+        source = &d;
     }
-    // DXC assigns a set/binding pair either way, so the authored attribute on
-    // the ResourceVar is the only place an implicit assignment is still
-    // distinguishable from a declared one. register() alone is not accepted:
-    // DXC would then derive the Vulkan slot from the DXIL register via the
-    // -fvk-*-shift policy, making the wire binding a function of toolchain
-    // defaults rather than of the source.
-    const auto &resourceVars =
-        emitter->getDeclResultIdMapper().getResourceVarsForRadRay();
-    const auto *resourceVar =
-        std::find_if(resourceVars.begin(), resourceVars.end(),
-                     [&](const clang::spirv::ResourceVar &value) noexcept {
-                       return value.getSpirvInstr() == variable;
-                     });
-    if (resourceVar == resourceVars.end() ||
-        resourceVar->getBinding() == nullptr) {
+    const bool heap = slot && slot->Heap;
+    const bool counter = slot && slot->Counter;
+    const bool explicitBinding =
+        source && (counter ? source->CounterBinding != Unknown
+                           : source->Binding != Unknown);
+    b.BindingOrigin = uint32_t(explicitBinding ? wire::Origin::Explicit
+                                               : wire::Origin::Automatic);
+    if (heap) {
+      b.Access |= wire::Heap;
+      b.KnownAccess |= wire::Heap;
+      for (const auto &use : _metadata.Uses)
+        if (use.BindingIndex == i)
+          _metadata.Entries[use.EntryIndex].Flags |=
+              b.Type == uint32_t(MetadataBindingKind::Sampler)
+                  ? wire::SamplerHeap
+                  : wire::ResourceHeap;
+    }
+    if (!_full && !explicitBinding && !heap && !counter)
       AddDiagnostic(2113,
-                    "SPIR-V resource '" + variableName +
+                    "SPIR-V resource '" + b.Name +
                         "' is missing an explicit [[vk::binding]] binding");
+    if (counter) {
+      b.Type = uint32_t(MetadataBindingKind::CounterBuffer);
+      counters[slot->Name] = i;
       continue;
     }
-    const int32_t group = variable->getDescriptorSetNo();
-    const int32_t binding = variable->getBindingNo();
-    if (group < 0 || binding < 0)
+    if (!source)
       continue;
-    // Group/Binding are the Vulkan set and binding here. The policy is written
-    // in D3D register terms, so its lookup goes through the declaration table
-    // rather than through these numbers.
-    const uint32_t declarationCount =
-        declaration != nullptr && declaration->Count != 0 ? declaration->Count
-                                                          : count;
-    MetadataBindingFact *fact = AddMetadataBinding(
-        _metadata, variableName, static_cast<uint32_t>(group),
-        static_cast<uint32_t>(binding), bindingKind, declarationCount, _stage);
-    if (fact && lowered == MetadataBindingKind::InputAttachment) {
-      if (!declaration || declaration->InputAttachmentIndex == UINT32_MAX ||
-          declarationCount != 1 || _stage != ShaderStage::Pixel) {
-        AddDiagnostic(2119, "input attachment requires an explicit fragment-stage input index");
-        continue;
-      }
-      const auto *image = llvm::cast<clang::spirv::ImageType>(valueType);
-      fact->InputAttachmentIndex = declaration->InputAttachmentIndex;
-      fact->InputScalarKind = ScalarKindFromSpirvType(image->getSampledType());
-      fact->MultisampledInput = image->isMSImage();
-    }
-    if (bindingKind == MetadataBindingKind::CBuffer) {
-      const auto *structure =
-          llvm::dyn_cast<clang::spirv::StructType>(valueType);
-      const uint32_t typeIndex = CollectSpirvStructFacts(structure, _metadata);
-      if (fact != nullptr) {
-        fact->TypeIndex = typeIndex;
-        const uint64_t bytes = (uint64_t(SpirvTypeSize(structure)) + 15u) & ~uint64_t(15u);
-        if (bytes > UINT_MAX)
-          _diagnostics.push_back({2107, "SPIR-V constant buffer size overflows"});
-        else
-          fact->BufferByteSize = static_cast<uint32_t>(bytes);
-      }
-      if (fact != nullptr && typeIndex == kMetadataNoType)
-        _diagnostics.push_back(
-            {2107, "SPIR-V constant buffer has no valid root type metadata"});
+    owners[source->Name] = i;
+    if (!combined && source->Kind != uint32_t(MetadataBindingKind::Unknown))
+      b.Type = source->Kind;
+    b.Name = source->Name;
+    ApplySourceInfo(b, *source);
+    if (b.Type == uint32_t(MetadataBindingKind::InputAttachment) &&
+        (b.InputAttachmentIndex != source->InputAttachmentIndex ||
+         b.StageMask != MetadataStageBitFor(ShaderStage::Pixel)))
+      AddDiagnostic(
+          2119,
+          "input attachment requires an explicit fragment-stage input index");
+  }
+  for (const auto &counter : counters) {
+    const auto it = owners.find(counter.first);
+    if (it == owners.end())
+      continue;
+    auto &owner = _metadata.Bindings[it->second];
+    owner.CounterIndex = counter.second;
+    if (owner.Counter == Unknown || !owner.Counter)
+      owner.Counter = uint32_t(wire::CounterKind::Counter);
+    _metadata.Bindings[counter.second].OwnerIndex = it->second;
+  }
+  for (auto &push : _metadata.RootConstants) {
+    const auto *source = FindDeclaration(push.Name);
+    if (!source)
+      for (const auto &d : _declarations)
+        if (d.HasVkPushConstant)
+          source = &d;
+    if (source && source->HasRegister) {
+      push.Name = source->Name;
+      push.Register = source->RegisterNumber;
+      push.RegisterSpace = source->RegisterSpace;
+    } else if (!_full) {
+      AddDiagnostic(
+          2120,
+          "push constant block '" + push.Name +
+              "' needs a register() annotation to be placed on both targets");
     }
   }
-
-  ApplyRootSignaturePolicy();
-
-  if (_stage == ShaderStage::Vertex)
-    CollectSpirvVertexInputs(*emitter);
+  AttachFieldDeclarations();
+  PublishRootSignatures();
+  return true;
 }
 #endif
 
@@ -3040,7 +2897,9 @@ Hash128 MakeContractHash(const ContractData &contract) {
       HashByte(first, second, static_cast<uint8_t>(character));
     HashByte(first, second, 0xff);
   };
-  addText(contract.Kind == ShaderKind::Graphics ? "graphics" : "compute");
+  addText(contract.Kind == ShaderKind::Library    ? "library"
+          : contract.Kind == ShaderKind::Graphics ? "graphics"
+                                                  : "compute");
   for (const KeywordGroup &group : contract.KeywordGroups) {
     addText(group.Name);
     for (const string &value : group.Values)
@@ -3090,15 +2949,9 @@ wstring ProfileName(const char *stage, uint32_t shaderModel) {
 }
 
 wstring ProfileForStage(ShaderStage stage, uint32_t shaderModel) {
-  switch (stage) {
-  case ShaderStage::Vertex:
-    return ProfileName("vs", shaderModel);
-  case ShaderStage::Pixel:
-    return ProfileName("ps", shaderModel);
-  case ShaderStage::Compute:
-    return ProfileName("cs", shaderModel);
-  }
-  return {};
+  return stage < ShaderStage::Count
+             ? ProfileName(wire::Profiles[uint8_t(stage)], shaderModel)
+             : wstring{};
 }
 
 bool ToWide(string_view value, wstring &result) {
@@ -3168,17 +3021,34 @@ bool CollectContractWithFrontend(const DiscoveryRequest &request,
 
   vector<wstring> argumentStorage;
   argumentStorage.emplace_back(L"-HV");
-  wstring hlslVersion;
-  if (!ToWide(std::to_string(request.HlslVersion), hlslVersion)) {
-    diagnostics.push_back({2000, "HLSL version argument is not valid UTF-8"});
-    return false;
-  }
-  argumentStorage.push_back(std::move(hlslVersion));
+  argumentStorage.push_back(request.HlslVersion ==
+                                    radray::shader::kRadRayDxcHlsl202x
+                                ? L"202x"
+                                : std::to_wstring(request.HlslVersion));
   argumentStorage.emplace_back(L"-T");
-  // Discovery uses the requested version except at SM 6.0, which has no lib_6_0.
-  argumentStorage.push_back(
-      ProfileName("lib", request.ShaderModel == 60 ? 61 : request.ShaderModel));
-  argumentStorage.emplace_back(L"-Vd");
+  // Use the concrete profile for explicit selection. For auto-discovery the
+  // only syntax profile capable of seeing all exports is a library.
+  if (request.Stage != ShaderStage::All &&
+      request.Stage != ShaderStage::Library) {
+    argumentStorage.push_back(
+        ProfileForStage(request.Stage, request.ShaderModel));
+    argumentStorage.emplace_back(L"-E");
+    wstring entry;
+    if (!ToWide(request.Entry, entry)) {
+      diagnostics.push_back({2000, "entry name is not valid UTF-8"});
+      return false;
+    }
+    argumentStorage.push_back(std::move(entry));
+  } else {
+    argumentStorage.push_back(ProfileName(
+        "lib", request.ShaderModel == 60 ? 61 : request.ShaderModel));
+    // Syntax-only discovery emits no object. DXC rejects lib_6_1/2 unless
+    // validation is disabled for that parse. Emitting compiles always validate.
+    if (request.ShaderModel < 63)
+      argumentStorage.emplace_back(L"-Vd");
+  }
+  if (request.Enable16BitTypes)
+    argumentStorage.emplace_back(L"-enable-16bit-types");
   if (request.AllResourcesBound != 0)
     argumentStorage.emplace_back(L"-all_resources_bound");
   if (request.WarningPolicy != 0)
@@ -3190,7 +3060,9 @@ bool CollectContractWithFrontend(const DiscoveryRequest &request,
   }
   if (target == RadRayDxcTarget::SPIRV) {
     argumentStorage.emplace_back(L"-spirv");
-    argumentStorage.emplace_back(L"-fspv-target-env=vulkan1.2");
+    argumentStorage.emplace_back(request.SpirvTargetEnv
+                                     ? L"-fspv-target-env=vulkan1.3"
+                                     : L"-fspv-target-env=vulkan1.2");
   }
   for (const NameValue &define : request.Defines) {
     const string argument = "-D" + define.Name + "=" + define.Value;
@@ -3237,8 +3109,8 @@ bool CollectContractWithFrontend(const DiscoveryRequest &request,
   sourceBuffer.Ptr = request.RootSource.data();
   sourceBuffer.Size = request.RootSource.size();
   sourceBuffer.Encoding = DXC_CP_UTF8;
-  RadRayFrontendObserver observer(request.SourceName, target,
-                                  ShaderStage::Vertex, true);
+  RadRayFrontendObserver observer(request.SourceName, target, request.Stage,
+                                  true, request.Entry, request.Full);
   CComPtr<IDxcResult> result;
   if (FAILED(CompileDxcWithRadRayObserver(
           &sourceBuffer, compilerArgs->GetArguments(), compilerArgs->GetCount(),
@@ -3253,12 +3125,6 @@ bool CollectContractWithFrontend(const DiscoveryRequest &request,
   return observer.Finalize(contract, diagnostics);
 }
 
-struct StageOutput {
-  vector<uint8_t> Bytecode;
-  vector<uint8_t> RootSignature;
-  MetadataFacts Facts;
-};
-
 bool CompileStage(const CompileRequest &request, RadRayDxcTarget target,
                   const EntryPoint &entry,
                   RadRayDxcIncludePathListView includePaths,
@@ -3270,12 +3136,12 @@ bool CompileStage(const CompileRequest &request, RadRayDxcTarget target,
   }
   vector<wstring> argumentStorage;
   argumentStorage.emplace_back(L"-HV");
-  wstring hlslVersion;
-  if (!ToWide(std::to_string(request.HlslVersion), hlslVersion)) {
-    diagnostics.push_back({2000, "HLSL version argument is not valid UTF-8"});
-    return false;
-  }
-  argumentStorage.push_back(std::move(hlslVersion));
+  argumentStorage.push_back(request.HlslVersion ==
+                                    radray::shader::kRadRayDxcHlsl202x
+                                ? L"202x"
+                                : std::to_wstring(request.HlslVersion));
+  if (request.Enable16BitTypes)
+    argumentStorage.emplace_back(L"-enable-16bit-types");
   argumentStorage.emplace_back(request.Optimize != 0 ? L"-O3" : L"-Od");
   if (request.DebugInfo != 0)
     argumentStorage.emplace_back(L"-Zi");
@@ -3284,7 +3150,8 @@ bool CompileStage(const CompileRequest &request, RadRayDxcTarget target,
   if (request.WarningPolicy != 0)
     argumentStorage.emplace_back(L"-WX");
   if (target == RadRayDxcTarget::DXIL) {
-    argumentStorage.emplace_back(L"-Qstrip_rootsignature");
+    if (entry.Stage != ShaderStage::Library)
+      argumentStorage.emplace_back(L"-Qstrip_rootsignature");
     // A push block is authorized with [[vk::push_constant]], which this lane
     // ignores by design. Without this the warning becomes an error under -WX
     // and the same source could not compile for both targets.
@@ -3292,7 +3159,9 @@ bool CompileStage(const CompileRequest &request, RadRayDxcTarget target,
   }
   if (target == RadRayDxcTarget::SPIRV) {
     argumentStorage.emplace_back(L"-spirv");
-    argumentStorage.emplace_back(L"-fspv-target-env=vulkan1.2");
+    argumentStorage.emplace_back(request.SpirvTargetEnv
+                                     ? L"-fspv-target-env=vulkan1.3"
+                                     : L"-fspv-target-env=vulkan1.2");
   }
   for (const NameValue &define : request.Defines) {
     const string argument = "-D" + define.Name + "=" + define.Value;
@@ -3330,13 +3199,21 @@ bool CompileStage(const CompileRequest &request, RadRayDxcTarget target,
     diagnostics.push_back({2000, "source or entry name is not valid UTF-8"});
     return false;
   }
+  if (!LookupShaderModel(wire::Profiles[uint8_t(entry.Stage)],
+                         request.ShaderModel)
+           ->IsValidForDxil()) {
+    diagnostics.push_back(
+        {2004, "requested stage is unavailable at this shader model"});
+    return false;
+  }
   const wstring stageProfile =
       ProfileForStage(entry.Stage, request.ShaderModel);
   CComPtr<IDxcCompilerArgs> compilerArgs;
-  if (FAILED(utils->BuildArguments(sourceName.c_str(), entryName.c_str(),
-                                   stageProfile.c_str(), arguments.data(),
-                                   static_cast<uint32_t>(arguments.size()),
-                                   nullptr, 0, &compilerArgs))) {
+  if (FAILED(utils->BuildArguments(
+          sourceName.c_str(), entryName.empty() ? nullptr : entryName.c_str(),
+          stageProfile.c_str(), arguments.data(),
+          static_cast<uint32_t>(arguments.size()), nullptr, 0,
+          &compilerArgs))) {
     diagnostics.push_back({2003, "fork DXC argument construction failed"});
     return false;
   }
@@ -3351,7 +3228,7 @@ bool CompileStage(const CompileRequest &request, RadRayDxcTarget target,
   source.Size = request.RootSource.size();
   source.Encoding = DXC_CP_UTF8;
   RadRayFrontendObserver observer(request.SourceName, target, entry.Stage,
-                                  false, entry.Name);
+                                  false, entry.Name, request.Full);
   CComPtr<IDxcResult> result;
   if (FAILED(CompileDxcWithRadRayObserver(
           &source, compilerArgs->GetArguments(), compilerArgs->GetCount(),
@@ -3374,10 +3251,26 @@ bool CompileStage(const CompileRequest &request, RadRayDxcTarget target,
   const auto *data = static_cast<const uint8_t *>(object->GetBufferPointer());
   output.Bytecode.assign(data, data + object->GetBufferSize());
 
+#ifdef ENABLE_SPIRV_CODEGEN
+  if (target == RadRayDxcTarget::SPIRV &&
+      !observer.FinishSpirv(output.Bytecode, request.SpirvTargetEnv)) {
+    observer.AppendDiagnostics(diagnostics);
+    return false;
+  }
+#endif
   output.Facts = observer.Metadata();
+  output.Facts.Module().Profile =
+      string(stageProfile.begin(), stageProfile.end());
+  output.Facts.Module().ShaderModel = request.ShaderModel;
+  output.Facts.Module().HlslVersion = request.HlslVersion;
   if (!observer.AppendDiagnostics(diagnostics))
     return false;
   if (target == RadRayDxcTarget::DXIL) {
+    if (!FinishDxil(output, entry.Stage == ShaderStage::Library, diagnostics))
+      return false;
+    if (entry.Stage == ShaderStage::Library)
+      return ResolveRootParameters(output.Facts, true, request.Full,
+                                   diagnostics);
     CComPtr<IDxcBlob> rootSignature;
     if (SUCCEEDED(result->GetOutput(DXC_OUT_ROOT_SIGNATURE,
                                     IID_PPV_ARGS(&rootSignature), nullptr)) &&
@@ -3421,1111 +3314,11 @@ bool CompileStage(const CompileRequest &request, RadRayDxcTarget target,
       }
       // The container is what the wire carries on this target; the hash keeps
       // identifying the policy, not the container that wraps it.
-      output.Facts.SerializedRootSignature = output.RootSignature;
+      output.Facts.Roots.front().Serialized = output.RootSignature;
     }
   }
-  return true;
-}
-
-struct WireRange {
-  uint32_t Offset;
-  uint32_t Size;
-};
-
-struct WireEnvelope {
-  uint32_t Magic;
-  uint16_t SchemaVersion;
-  uint16_t HeaderSize;
-  uint32_t TotalSize;
-  uint8_t Target;
-  uint8_t StageMask;
-  uint16_t Flags;
-  WireRange EntryRecords;
-  WireRange BindingRecords;
-  WireRange TypeRecords;
-  WireRange RootConstantRecords;
-  WireRange VertexInputRecords;
-  // Immutable sampler states in policy order, referenced by
-  // ShaderArtifactBindingRecord::SamplerIndex. Vulkan only.
-  WireRange SamplerRecords;
-  WireRange RootSignature;
-  WireRange Bytecode;
-  uint64_t ToolchainIdentity;
-  uint8_t Contract[16];
-  uint8_t BytecodeDigest[16];
-  // Digest of the target-independent layout the compiler published. The
-  // resolved, target-typed layout is derived from it and digested separately.
-  uint8_t BasePipelineLayoutDigest[16];
-  uint8_t GpuArtifact[16];
-};
-
-struct ShaderArtifactEntryRecord {
-  WireRange Name;
-  uint8_t Stage;
-  uint8_t Flags;
-  uint32_t InterfaceOffset;
-  uint32_t InterfaceSize;
-};
-
-struct ShaderArtifactBindingRecord {
-  WireRange Name;
-  uint32_t Group;
-  uint32_t Binding;
-  uint32_t Type;
-  uint32_t Count;
-  uint32_t StageMask;
-  // Where the policy puts this binding: a descriptor table, a root descriptor
-  // bound by address, or a D3D static sampler slot that owns no table entry.
-  uint32_t Placement;
-  // Index into SamplerRecords, or 0xffffffff when the binding is not an
-  // immutable sampler.
-  uint32_t SamplerIndex;
-  uint32_t Flags;
-  // Lane-local owner in TypeRecords. Only CBuffer bindings may carry one.
-  uint32_t TypeIndex;
-  uint32_t BufferByteSize;
-  uint32_t InputAttachmentIndex, InputScalarKind;
-  bool MultisampledInput;
-};
-
-struct ShaderArtifactTypeRecord {
-  WireRange Name;
-  uint32_t ParentIndex;
-  uint32_t Kind;
-  uint32_t ElementCount;
-  uint32_t Offset;
-  uint32_t Size;
-  uint32_t Stride;
-  // bit 0: HLSL row_major matrix. Other bits remain reserved and must be zero.
-  uint32_t Flags;
-  uint32_t TypeIndex;
-  uint32_t ScalarKind;
-  uint32_t RowCount;
-  uint32_t ColumnCount;
-  uint32_t ElementKind;
-  uint32_t ElementSize;
-  uint32_t MatrixStride;
-};
-
-struct ShaderArtifactRootConstantRecord {
-  // Declaration name of the push block. The push handle table is keyed on it.
-  WireRange Name;
-  uint32_t RegisterSpace;
-  uint32_t Register;
-  uint32_t Offset;
-  uint32_t Size;
-  uint32_t StageMask;
-  uint32_t Flags;
-  // Lane-local payload owner in TypeRecords, or 0xffffffff when no live
-  // payload tree exists for this policy declaration.
-  uint32_t TypeIndex;
-};
-
-// A static sampler state in Vulkan terms. Every field holds the official Vulkan
-// enumerant value, so the backend consumes it without a second mapping table.
-struct ShaderArtifactSamplerRecord {
-  uint32_t MagFilter;
-  uint32_t MinFilter;
-  uint32_t MipmapMode;
-  uint32_t AddressModeU;
-  uint32_t AddressModeV;
-  uint32_t AddressModeW;
-  float MipLodBias;
-  uint32_t AnisotropyEnable;
-  float MaxAnisotropy;
-  uint32_t CompareEnable;
-  uint32_t CompareOp;
-  float MinLod;
-  float MaxLod;
-  uint32_t BorderColor;
-  uint32_t ReductionMode;
-  uint32_t Flags;
-};
-
-struct ShaderArtifactVertexInputRecord {
-  WireRange Semantic;
-  uint32_t SemanticIndex;
-  uint32_t Location;
-  uint32_t ComponentType;
-  uint32_t ComponentCount;
-  uint32_t Flags;
-};
-
-static_assert(sizeof(WireEnvelope) == 152);
-
-// Schema 10 records use explicit little-endian words, independent of host
-// struct layout.
-uint32_t MetadataU32(const uint8_t *data, size_t offset) {
-  uint32_t value = 0;
-  for (size_t i = 0; i < 4; ++i)
-    value |= uint32_t(data[offset + i]) << (i * 8);
-  return value;
-}
-uint32_t MetadataFloatBits(float value) {
-  uint32_t bits;
-  std::memcpy(&bits, &value, sizeof(bits));
-  return bits;
-}
-
-uint32_t MetadataRecordSize(const ShaderArtifactEntryRecord &) { return 20; }
-bool EncodeMetadataRecord(const ShaderArtifactEntryRecord &record,
-                          vector<uint8_t> &output) {
-  if (record.Stage > 255u)
-    return false;
-  if (record.Flags > 0u)
-    return false;
-  AppendU32(output, record.Name.Offset);
-  AppendU32(output, record.Name.Size);
-  AppendU32(output, (uint32_t(record.Stage) << 0));
-  AppendU32(output, record.InterfaceOffset);
-  AppendU32(output, record.InterfaceSize);
-  return true;
-}
-uint32_t MetadataRecordSize(const ShaderArtifactBindingRecord &) { return 36; }
-bool EncodeMetadataRecord(const ShaderArtifactBindingRecord &record,
-                          vector<uint8_t> &output) {
-  if (record.Type > 15u)
-    return false;
-  if (record.StageMask > 7u)
-    return false;
-  if (record.Placement > 3u)
-    return false;
-  if (record.Flags > 0u)
-    return false;
-  AppendU32(output, record.Name.Offset);
-  AppendU32(output, record.Name.Size);
-  AppendU32(output, record.Group);
-  AppendU32(output, record.Binding);
-  AppendU32(output, (uint32_t(record.Type) << 0) |
-                        (uint32_t(record.StageMask) << 4) |
-                        (uint32_t(record.Placement) << 7) |
-                        (record.InputScalarKind << 9) |
-                        (uint32_t(record.MultisampledInput) << 12));
-  AppendU32(output, record.Count);
-  AppendU32(output, record.SamplerIndex);
-  AppendU32(output, record.TypeIndex);
-  AppendU32(output, record.Type == static_cast<uint32_t>(MetadataBindingKind::InputAttachment)
-                        ? record.InputAttachmentIndex : record.BufferByteSize);
-  return true;
-}
-uint32_t MetadataRecordSize(const ShaderArtifactTypeRecord &) { return 44; }
-bool EncodeMetadataRecord(const ShaderArtifactTypeRecord &record,
-                          vector<uint8_t> &output) {
-  if (record.Kind > 7u)
-    return false;
-  if (record.ElementKind > 7u)
-    return false;
-  if (record.ScalarKind > 7u)
-    return false;
-  if (record.RowCount > 7u)
-    return false;
-  if (record.ColumnCount > 7u)
-    return false;
-  if (record.Flags > 1u)
-    return false;
-  AppendU32(output, record.Name.Offset);
-  AppendU32(output, record.Name.Size);
-  AppendU32(output, record.ParentIndex);
-  AppendU32(output, (uint32_t(record.Kind) << 0) |
-                        (uint32_t(record.ElementKind) << 3) |
-                        (uint32_t(record.ScalarKind) << 6) |
-                        (uint32_t(record.RowCount) << 9) |
-                        (uint32_t(record.ColumnCount) << 12) |
-                        (uint32_t(record.Flags) << 15));
-  AppendU32(output, record.ElementCount);
-  AppendU32(output, record.Offset);
-  AppendU32(output, record.Size);
-  AppendU32(output, record.Stride);
-  AppendU32(output, record.TypeIndex);
-  AppendU32(output, record.ElementSize);
-  AppendU32(output, record.MatrixStride);
-  return true;
-}
-bool DecodeMetadataType(const uint8_t *input,
-                        ShaderArtifactTypeRecord &record) {
-  record.Name.Offset = MetadataU32(input, 0);
-  record.Name.Size = MetadataU32(input, 4);
-  record.ParentIndex = MetadataU32(input, 8);
-  const uint32_t packed = MetadataU32(input, 12);
-  if (packed & ~65535u)
-    return false;
-  record.Kind = (packed >> 0) & 7u;
-  record.ElementKind = (packed >> 3) & 7u;
-  record.ScalarKind = (packed >> 6) & 7u;
-  record.RowCount = (packed >> 9) & 7u;
-  record.ColumnCount = (packed >> 12) & 7u;
-  record.Flags = (packed >> 15) & 1u;
-  record.ElementCount = MetadataU32(input, 16);
-  record.Offset = MetadataU32(input, 20);
-  record.Size = MetadataU32(input, 24);
-  record.Stride = MetadataU32(input, 28);
-  record.TypeIndex = MetadataU32(input, 32);
-  record.ElementSize = MetadataU32(input, 36);
-  record.MatrixStride = MetadataU32(input, 40);
-  return true;
-}
-uint32_t MetadataRecordSize(const ShaderArtifactRootConstantRecord &) {
-  return 32;
-}
-bool EncodeMetadataRecord(const ShaderArtifactRootConstantRecord &record,
-                          vector<uint8_t> &output) {
-  if (record.StageMask > 7u)
-    return false;
-  if (record.Flags > 1u)
-    return false;
-  AppendU32(output, record.Name.Offset);
-  AppendU32(output, record.Name.Size);
-  AppendU32(output, record.RegisterSpace);
-  AppendU32(output, record.Register);
-  AppendU32(output, record.Offset);
-  AppendU32(output, record.Size);
-  AppendU32(output, (uint32_t(record.StageMask) << 0) | (record.Flags << 3));
-  AppendU32(output, record.TypeIndex);
-  return true;
-}
-uint32_t MetadataRecordSize(const ShaderArtifactVertexInputRecord &) {
-  return 20;
-}
-bool EncodeMetadataRecord(const ShaderArtifactVertexInputRecord &record,
-                          vector<uint8_t> &output) {
-  if (record.ComponentType > 3u)
-    return false;
-  if (record.ComponentCount > 7u)
-    return false;
-  if (record.Flags > 0u)
-    return false;
-  AppendU32(output, record.Semantic.Offset);
-  AppendU32(output, record.Semantic.Size);
-  AppendU32(output, record.SemanticIndex);
-  AppendU32(output, record.Location);
-  AppendU32(output, (uint32_t(record.ComponentType) << 0) |
-                        (uint32_t(record.ComponentCount) << 2));
-  return true;
-}
-uint32_t MetadataRecordSize(const ShaderArtifactSamplerRecord &) { return 20; }
-bool EncodeMetadataRecord(const ShaderArtifactSamplerRecord &record,
-                          vector<uint8_t> &output) {
-  if (record.MagFilter > 1u)
-    return false;
-  if (record.MinFilter > 1u)
-    return false;
-  if (record.MipmapMode > 1u)
-    return false;
-  if (record.AddressModeU > 7u)
-    return false;
-  if (record.AddressModeV > 7u)
-    return false;
-  if (record.AddressModeW > 7u)
-    return false;
-  if (record.AnisotropyEnable > 1u)
-    return false;
-  if (record.CompareEnable > 1u)
-    return false;
-  if (record.CompareOp > 7u)
-    return false;
-  if (record.BorderColor > 7u)
-    return false;
-  if (record.ReductionMode > 3u)
-    return false;
-  if (record.Flags > 1u)
-    return false;
-  AppendU32(output, (uint32_t(record.MagFilter) << 0) |
-                        (uint32_t(record.MinFilter) << 1) |
-                        (uint32_t(record.MipmapMode) << 2) |
-                        (uint32_t(record.AddressModeU) << 3) |
-                        (uint32_t(record.AddressModeV) << 6) |
-                        (uint32_t(record.AddressModeW) << 9) |
-                        (uint32_t(record.AnisotropyEnable) << 12) |
-                        (uint32_t(record.CompareEnable) << 13) |
-                        (uint32_t(record.CompareOp) << 14) |
-                        (uint32_t(record.BorderColor) << 17) |
-                        (uint32_t(record.ReductionMode) << 20) |
-                        (uint32_t(record.Flags) << 22));
-  AppendU32(output, MetadataFloatBits(record.MipLodBias));
-  AppendU32(output, MetadataFloatBits(record.MaxAnisotropy));
-  AppendU32(output, MetadataFloatBits(record.MinLod));
-  AppendU32(output, MetadataFloatBits(record.MaxLod));
-  return true;
-}
-string WireName(const vector<uint8_t> &blob, WireRange range) {
-  if (range.Offset > blob.size() || range.Size > blob.size() - range.Offset)
-    return {};
-  return string(reinterpret_cast<const char *>(blob.data() + range.Offset),
-                range.Size);
-}
-
-struct TypePayloadField {
-  string Name;
-  uint32_t Kind{0};
-  uint32_t ElementCount{0};
-  uint32_t Offset{0};
-  uint32_t Size{0};
-  uint32_t Stride{0};
-  uint32_t Flags{0};
-  uint32_t ScalarKind{0};
-  uint32_t RowCount{0};
-  uint32_t ColumnCount{0};
-  uint32_t ElementKind{0};
-  uint32_t ElementSize{0};
-  uint32_t MatrixStride{0};
-  string NestedName;
-};
-
-struct TypePayloadRoot {
-  string Name;
-  uint32_t Kind{0};
-  uint32_t ElementCount{0};
-  uint32_t Offset{0};
-  uint32_t Size{0};
-  uint32_t Stride{0};
-  uint32_t Flags{0};
-  uint32_t ScalarKind{0};
-  uint32_t RowCount{0};
-  uint32_t ColumnCount{0};
-  vector<TypePayloadField> Fields;
-};
-
-void CopyTypeShape(TypePayloadField &field,
-                   const ShaderArtifactTypeRecord &record) noexcept {
-  field.Kind = record.Kind;
-  field.ElementCount = record.ElementCount;
-  field.Offset = record.Offset;
-  field.Size = record.Size;
-  field.Stride = record.Stride;
-  field.Flags = record.Flags;
-  field.ScalarKind = record.ScalarKind;
-  field.RowCount = record.RowCount;
-  field.ColumnCount = record.ColumnCount;
-  field.ElementKind = record.ElementKind;
-  field.ElementSize = record.ElementSize;
-  field.MatrixStride = record.MatrixStride;
-}
-
-bool SameTypePayloadField(const TypePayloadField &left,
-                          const TypePayloadField &right) noexcept {
-  return left.Name == right.Name && left.Kind == right.Kind &&
-         left.ElementCount == right.ElementCount &&
-         left.Offset == right.Offset && left.Size == right.Size &&
-         left.Stride == right.Stride && left.Flags == right.Flags &&
-         left.ScalarKind == right.ScalarKind &&
-         left.RowCount == right.RowCount &&
-         left.ColumnCount == right.ColumnCount &&
-         left.ElementKind == right.ElementKind &&
-         left.ElementSize == right.ElementSize &&
-         left.MatrixStride == right.MatrixStride &&
-         left.NestedName == right.NestedName;
-}
-
-bool ReadTypePayloads(const vector<uint8_t> &metadata,
-                      vector<TypePayloadRoot> &roots) {
-  if (metadata.size() < 152)
-    return false;
-  const WireRange range{MetadataU32(metadata.data(), 32),
-                        MetadataU32(metadata.data(), 36)};
-  const uint32_t stride = MetadataRecordSize(ShaderArtifactTypeRecord{});
-  if (range.Size % stride || range.Offset > metadata.size() ||
-      range.Size > metadata.size() - range.Offset)
-    return false;
-  const uint32_t count = range.Size / stride;
-  vector<ShaderArtifactTypeRecord> types(count);
-  for (uint32_t index = 0; index < count; ++index)
-    if (!DecodeMetadataType(metadata.data() + range.Offset + index * stride,
-                            types[index]))
-      return false;
-  for (uint32_t index = 0; index < count; ++index) {
-    if (types[index].ParentIndex != kMetadataNoParent)
-      continue;
-    TypePayloadRoot root;
-    root.Name = WireName(metadata, types[index].Name);
-    TypePayloadField shape{};
-    CopyTypeShape(shape, types[index]);
-    root.Kind = shape.Kind;
-    root.ElementCount = shape.ElementCount;
-    root.Offset = shape.Offset;
-    root.Size = shape.Size;
-    root.Stride = shape.Stride;
-    root.Flags = shape.Flags;
-    root.ScalarKind = shape.ScalarKind;
-    root.RowCount = shape.RowCount;
-    root.ColumnCount = shape.ColumnCount;
-    for (uint32_t child = 0; child < count; ++child) {
-      if (types[child].ParentIndex != index)
-        continue;
-      TypePayloadField field;
-      field.Name = WireName(metadata, types[child].Name);
-      CopyTypeShape(field, types[child]);
-      if (types[child].TypeIndex != kMetadataNoType &&
-          types[child].TypeIndex < count)
-        field.NestedName =
-            WireName(metadata, types[types[child].TypeIndex].Name);
-      root.Fields.push_back(std::move(field));
-    }
-    roots.push_back(std::move(root));
-  }
-  return true;
-}
-
-bool LaneTypePayloadsAgree(const vector<uint8_t> &dxil,
-                           const vector<uint8_t> &spirv,
-                           vector<Diagnostic> &diagnostics) {
-  vector<TypePayloadRoot> left;
-  vector<TypePayloadRoot> right;
-  if (!ReadTypePayloads(dxil, left) || !ReadTypePayloads(spirv, right)) {
-    diagnostics.push_back(
-        {2108, "DXIL and SPIR-V type metadata could not be compared"});
-    return false;
-  }
-  for (const TypePayloadRoot &dxilRoot : left) {
-    const auto found =
-        std::find_if(right.begin(), right.end(),
-                     [&](const TypePayloadRoot &candidate) noexcept {
-                       return candidate.Name == dxilRoot.Name;
-                     });
-    if (found == right.end())
-      continue;
-    if (dxilRoot.Kind != found->Kind ||
-        dxilRoot.ElementCount != found->ElementCount ||
-        dxilRoot.Offset != found->Offset || dxilRoot.Size != found->Size ||
-        dxilRoot.Stride != found->Stride || dxilRoot.Flags != found->Flags ||
-        dxilRoot.ScalarKind != found->ScalarKind ||
-        dxilRoot.RowCount != found->RowCount ||
-        dxilRoot.ColumnCount != found->ColumnCount ||
-        dxilRoot.Fields.size() != found->Fields.size()) {
-      diagnostics.push_back(
-          {2108, "DXIL and SPIR-V disagree on type metadata for '" +
-                     dxilRoot.Name + "'"});
-      return false;
-    }
-    for (size_t field = 0; field < dxilRoot.Fields.size(); ++field) {
-      const auto paired = std::find_if(found->Fields.begin(), found->Fields.end(),
-          [&](const TypePayloadField &candidate) { return candidate.Name == dxilRoot.Fields[field].Name; });
-      if (paired == found->Fields.end() || !SameTypePayloadField(dxilRoot.Fields[field], *paired)) {
-        diagnostics.push_back(
-            {2108, "DXIL and SPIR-V disagree on type metadata for '" +
-                       dxilRoot.Name + "." + dxilRoot.Fields[field].Name +
-                       "'"});
-        return false;
-      }
-    }
-  }
-  return true;
-}
-
-// Stages only report the struct types reachable from their own live resources
-// (DXIL runs RemoveUnusedResources, SPIR-V filters by entry-point use), so the
-// per-stage Types arrays are merged as a union keyed by root struct name.
-// 2107 now means two stages saw the *same* struct with a different layout.
-bool MergeTypeFacts(vector<MetadataTypeFact> &target,
-                    const vector<MetadataTypeFact> &source,
-                    vector<uint32_t> &rootRemap,
-                    vector<Diagnostic> &diagnostics) {
-  const auto fail = [&diagnostics]() {
-    diagnostics.push_back({2107, "frontend stages disagree on type metadata"});
-    return false;
-  };
-  rootRemap.assign(source.size(), kMetadataNoType);
-  for (size_t index = 0; index < source.size();) {
-    const MetadataTypeFact &root = source[index];
-    if (root.ParentIndex != kMetadataNoParent)
-      return fail();
-    const size_t blockBegin = index;
-    size_t blockEnd = index + 1;
-    while (blockEnd < source.size() &&
-           source[blockEnd].ParentIndex == static_cast<uint32_t>(blockBegin))
-      ++blockEnd;
-    const auto found =
-        std::find_if(target.begin(), target.end(),
-                     [&](const MetadataTypeFact &candidate) noexcept {
-                       return candidate.ParentIndex == kMetadataNoParent &&
-                              candidate.Name == root.Name;
-                     });
-    uint32_t targetRoot = kMetadataNoType;
-    if (found == target.end()) {
-      targetRoot = static_cast<uint32_t>(target.size());
-      target.push_back(root);
-      target.back().TypeIndex = kMetadataNoType;
-      for (size_t field = blockBegin + 1; field < blockEnd; ++field) {
-        target.push_back(source[field]);
-        target.back().ParentIndex = targetRoot;
-        target.back().TypeIndex = kMetadataNoType;
-      }
-    } else {
-      targetRoot = static_cast<uint32_t>(found - target.begin());
-      vector<size_t> targetFields;
-      for (size_t entry = 0; entry < target.size(); ++entry)
-        if (target[entry].ParentIndex == targetRoot)
-          targetFields.push_back(entry);
-      const size_t fieldCount = blockEnd - blockBegin - 1;
-      if (targetFields.size() != fieldCount || !SameTypePayload(*found, root))
-        return fail();
-      for (size_t field = 0; field < fieldCount; ++field) {
-        const MetadataTypeFact &left = target[targetFields[field]];
-        const MetadataTypeFact &right = source[blockBegin + 1 + field];
-        if (!SameTypePayload(left, right))
-          return fail();
-      }
-    }
-    rootRemap[blockBegin] = targetRoot;
-    index = blockEnd;
-  }
-  if (!ResolveMetadataTypeIndices(target))
-    return fail();
-  return true;
-}
-
-bool MergeMetadataFacts(const ContractData &contract, RadRayDxcTarget target,
-                        const vector<StageOutput> &stages, MetadataFacts &facts,
-                        vector<Diagnostic> &diagnostics) {
-  (void)contract;
-  facts = {};
-  for (const StageOutput &stage : stages) {
-    const MetadataFacts &source = stage.Facts;
-    // The policy is a translation-unit fact, so a stage that saw one must have
-    // seen the same one, down to the serialized bytes and the sampler table.
-    if (source.HasRootSignature) {
-      // Only D3D ships the serialized carrier; Vulkan describes the same policy
-      // through placements and sampler records.
-      if (target == RadRayDxcTarget::DXIL &&
-          source.SerializedRootSignature.empty()) {
-        diagnostics.push_back(
-            {2106, "RootSignature metadata has no serialized output"});
-        return false;
-      }
-      if (facts.HasRootSignature) {
-        if (!(facts.RootSignatureHash == source.RootSignatureHash) ||
-            facts.SerializedRootSignature != source.SerializedRootSignature) {
-          diagnostics.push_back(
-              {2105,
-               "stages disagree on the [RootSignature] policy they declare"});
-          return false;
-        }
-        if (facts.Samplers.size() != source.Samplers.size()) {
-          diagnostics.push_back(
-              {2105, "stages disagree on the policy's static sampler table"});
-          return false;
-        }
-        for (size_t index = 0; index < facts.Samplers.size(); ++index)
-          if (!SameSamplerFact(facts.Samplers[index], source.Samplers[index])) {
-            diagnostics.push_back(
-                {2105, "stages disagree on the policy's static sampler table"});
-            return false;
-          }
-      }
-      facts.HasRootSignature = true;
-      facts.RootSignatureHash = source.RootSignatureHash;
-      facts.SerializedRootSignature = source.SerializedRootSignature;
-      facts.Samplers = source.Samplers;
-    }
-
-    vector<uint32_t> rootRemap;
-    if (!MergeTypeFacts(facts.Types, source.Types, rootRemap, diagnostics))
-      return false;
-    const auto remapOwner = [&](uint32_t sourceIndex,
-                                uint32_t &targetIndex) -> bool {
-      if (sourceIndex == kMetadataNoType) {
-        targetIndex = kMetadataNoType;
-        return true;
-      }
-      if (sourceIndex >= rootRemap.size() ||
-          rootRemap[sourceIndex] == kMetadataNoType) {
-        diagnostics.push_back(
-            {2107, "declaration owner does not reference root type metadata"});
-        return false;
-      }
-      targetIndex = rootRemap[sourceIndex];
-      return true;
-    };
-
-    for (const MetadataBindingFact &sourceBinding : source.Bindings) {
-      MetadataBindingFact binding = sourceBinding;
-      if (!remapOwner(sourceBinding.TypeIndex, binding.TypeIndex))
-        return false;
-      const auto found =
-          std::find_if(facts.Bindings.begin(), facts.Bindings.end(),
-                       [&](const MetadataBindingFact &value) noexcept {
-                         return value.Name == binding.Name;
-                       });
-      if (found == facts.Bindings.end()) {
-        facts.Bindings.push_back(std::move(binding));
-        continue;
-      }
-      if (found->Group != binding.Group || found->Binding != binding.Binding ||
-          found->RegisterClass != binding.RegisterClass ||
-          found->Type != binding.Type || found->Count != binding.Count ||
-          found->Placement != binding.Placement ||
-          found->SamplerIndex != binding.SamplerIndex ||
-          found->TypeIndex != binding.TypeIndex ||
-          found->InputAttachmentIndex != binding.InputAttachmentIndex ||
-          found->InputScalarKind != binding.InputScalarKind ||
-          found->MultisampledInput != binding.MultisampledInput ||
-          found->BufferByteSize != binding.BufferByteSize ||
-          found->HasDeclarationRegister != binding.HasDeclarationRegister ||
-          (binding.HasDeclarationRegister &&
-           (found->DeclarationRegisterSpace !=
-                binding.DeclarationRegisterSpace ||
-            found->DeclarationRegisterNumber !=
-                binding.DeclarationRegisterNumber))) {
-        diagnostics.push_back(
-            {2109, "frontend stages disagree on a resource binding"});
-        return false;
-      }
-      found->StageMask |= binding.StageMask;
-      found->Flags |= binding.Flags;
-    }
-
-    for (const MetadataRootConstantFact &sourceConstant :
-         source.RootConstants) {
-      MetadataRootConstantFact constant = sourceConstant;
-      if (!remapOwner(sourceConstant.TypeIndex, constant.TypeIndex))
-        return false;
-      const auto found =
-          std::find_if(facts.RootConstants.begin(), facts.RootConstants.end(),
-                       [&](const MetadataRootConstantFact &value) noexcept {
-                         return value.Name == constant.Name &&
-                                value.RegisterSpace == constant.RegisterSpace &&
-                                value.Register == constant.Register;
-                       });
-      if (found == facts.RootConstants.end()) {
-        facts.RootConstants.push_back(std::move(constant));
-        continue;
-      }
-      if (found->Offset != constant.Offset || found->Size != constant.Size ||
-          found->Flags != constant.Flags ||
-          (found->TypeIndex != kMetadataNoType &&
-           constant.TypeIndex != kMetadataNoType &&
-           found->TypeIndex != constant.TypeIndex)) {
-        diagnostics.push_back(
-            {2124, "frontend stages disagree on a push constant block"});
-        return false;
-      }
-      if (found->TypeIndex == kMetadataNoType)
-        found->TypeIndex = constant.TypeIndex;
-      found->StageMask |= constant.StageMask;
-    }
-
-    for (const MetadataVertexInputFact &input : source.VertexInputs) {
-      const auto found =
-          std::find_if(facts.VertexInputs.begin(), facts.VertexInputs.end(),
-                       [&](const MetadataVertexInputFact &value) noexcept {
-                         return value.Semantic == input.Semantic &&
-                                value.SemanticIndex == input.SemanticIndex;
-                       });
-      if (found == facts.VertexInputs.end())
-        facts.VertexInputs.push_back(input);
-      else if (found->Location != input.Location ||
-               found->ComponentType != input.ComponentType ||
-               found->ComponentCount != input.ComponentCount) {
-        diagnostics.push_back(
-            {2108, "frontend stages disagree on vertex input metadata"});
-        return false;
-      }
-    }
-  }
-
-  if (target == RadRayDxcTarget::SPIRV && facts.RootConstants.size() > 1) {
-    diagnostics.push_back(
-        {2103, "SPIR-V source contains multiple push constant blocks"});
-    return false;
-  }
-  for (MetadataRootConstantFact &constant : facts.RootConstants)
-    constant.StageMask &= 0x7u;
-  return true;
-}
-
-template <typename T>
-vector<const T *> MetadataByName(const vector<T> &values) {
-  vector<const T *> sorted;
-  for (const auto &value : values)
-    sorted.push_back(&value);
-  std::sort(sorted.begin(), sorted.end(),
-            [](const T *a, const T *b) { return a->Name < b->Name; });
-  return sorted;
-}
-
-vector<uint8_t> CanonicalGpuInterface(const ContractData &contract,
-                                      const MetadataFacts &facts) {
-  vector<uint8_t> bytes;
-  AppendString(bytes, "RadRay.GPU.Interface");
-  AppendU32(
-      bytes,
-      1); // Canonical interface encoding version, independent of wire schema.
-  AppendByte(bytes, facts.HasRootSignature ? 1u : 0u);
-  if (facts.HasRootSignature)
-    for (uint8_t b : facts.RootSignatureHash.Bytes)
-      AppendByte(bytes, b);
-  AppendU32(bytes, static_cast<uint32_t>(contract.EntryPoints.size()));
-  for (const auto *e : MetadataByName(contract.EntryPoints)) {
-    AppendString(bytes, e->Name);
-    AppendByte(bytes, static_cast<uint8_t>(e->Stage));
-  }
-  AppendU32(bytes, static_cast<uint32_t>(facts.Bindings.size()));
-  for (const auto *b : MetadataByName(facts.Bindings)) {
-    AppendString(bytes, b->Name);
-    for (uint32_t v :
-         {b->Group, b->Binding, b->Type, b->Count, b->StageMask, b->Placement})
-      AppendU32(bytes, v);
-    const bool immutable = b->SamplerIndex != kMetadataNoSampler;
-    AppendByte(bytes, immutable ? 1u : 0u);
-    if (immutable) {
-      const auto &state = facts.Samplers[b->SamplerIndex];
-      for (uint32_t v :
-           {state.MagFilter, state.MinFilter, state.MipmapMode,
-            state.AddressModeU, state.AddressModeV, state.AddressModeW,
-            MetadataFloatBits(state.MipLodBias), state.AnisotropyEnable,
-            MetadataFloatBits(state.MaxAnisotropy), state.CompareEnable,
-            state.CompareOp, MetadataFloatBits(state.MinLod),
-            MetadataFloatBits(state.MaxLod), state.BorderColor,
-            state.ReductionMode, state.Flags})
-        AppendU32(bytes, v);
-    }
-  }
-  AppendU32(bytes, static_cast<uint32_t>(facts.RootConstants.size()));
-  for (const auto *p : MetadataByName(facts.RootConstants)) {
-    AppendString(bytes, p->Name);
-    for (uint32_t v : {p->RegisterSpace, p->Register, p->Offset, p->Size,
-                       p->StageMask, p->Flags})
-      AppendU32(bytes, v);
-  }
-  vector<const MetadataVertexInputFact *> vertices;
-  for (const auto &v : facts.VertexInputs)
-    vertices.push_back(&v);
-  std::sort(
-      vertices.begin(), vertices.end(),
-      [](const MetadataVertexInputFact *a, const MetadataVertexInputFact *b) {
-        return std::tie(a->Location, a->Semantic, a->SemanticIndex) <
-               std::tie(b->Location, b->Semantic, b->SemanticIndex);
-      });
-  AppendU32(bytes, static_cast<uint32_t>(vertices.size()));
-  for (const auto *v : vertices) {
-    AppendString(bytes, v->Semantic);
-    for (uint32_t n :
-         {v->SemanticIndex, v->Location, v->ComponentType, v->ComponentCount})
-      AppendU32(bytes, n);
-  }
-  return bytes;
-}
-
-void EncodeMetadataEnvelope(const WireEnvelope &e, vector<uint8_t> &output) {
-  AppendU32(output, e.Magic);
-  AppendU16(output, e.SchemaVersion);
-  AppendU16(output, e.HeaderSize);
-  AppendU32(output, e.TotalSize);
-  AppendByte(output, e.Target);
-  AppendByte(output, e.StageMask);
-  AppendU16(output, e.Flags);
-  for (const auto &range :
-       {e.EntryRecords, e.BindingRecords, e.TypeRecords, e.RootConstantRecords,
-        e.VertexInputRecords, e.SamplerRecords, e.RootSignature, e.Bytecode}) {
-    AppendU32(output, range.Offset);
-    AppendU32(output, range.Size);
-  }
-  AppendU32(output, static_cast<uint32_t>(e.ToolchainIdentity));
-  AppendU32(output, static_cast<uint32_t>(e.ToolchainIdentity >> 32));
-  for (const auto *hash : {e.Contract, e.BytecodeDigest,
-                           e.BasePipelineLayoutDigest, e.GpuArtifact})
-    for (size_t i = 0; i < 16; ++i)
-      AppendByte(output, hash[i]);
-}
-
-bool BuildMetadata(const CompileRequest &request, const ContractData &contract,
-                   RadRayDxcTarget target, const vector<StageOutput> &stages,
-                   vector<Diagnostic> &diagnostics, vector<uint8_t> &metadata) {
-  MetadataFacts facts;
-  if (!MergeMetadataFacts(contract, target, stages, facts, diagnostics))
-    return false;
-  const auto isRootStruct = [&](uint32_t typeIndex) noexcept {
-    return typeIndex < facts.Types.size() &&
-           facts.Types[typeIndex].ParentIndex == kMetadataNoParent &&
-           facts.Types[typeIndex].Kind == 4u;
-  };
-  for (const MetadataBindingFact &binding : facts.Bindings) {
-    if (binding.SamplerIndex != kMetadataNoSampler &&
-        binding.SamplerIndex >= facts.Samplers.size()) {
-      diagnostics.push_back(
-          {2125, "resource binding has an invalid sampler reference"});
-      return false;
-    }
-    const bool cbuffer =
-        binding.Type == static_cast<uint32_t>(MetadataBindingKind::CBuffer);
-    if ((cbuffer && !isRootStruct(binding.TypeIndex)) ||
-        (!cbuffer && binding.TypeIndex != kMetadataNoType)) {
-      diagnostics.push_back(
-          {2109, "resource binding has an invalid payload owner"});
-      return false;
-    }
-  }
-  for (const MetadataRootConstantFact &constant : facts.RootConstants) {
-    if (constant.TypeIndex == kMetadataNoType)
-      continue;
-    if (!isRootStruct(constant.TypeIndex) ||
-        facts.Types[constant.TypeIndex].Size > constant.Size) {
-      diagnostics.push_back(
-          {2124, "root constant has an invalid payload owner"});
-      return false;
-    }
-  }
-
-  const uint64_t entryOffset = 152;
-  const uint64_t entryBytes = uint64_t(contract.EntryPoints.size()) *
-                              MetadataRecordSize(ShaderArtifactEntryRecord{});
-  const uint64_t bindingOffset = entryOffset + entryBytes;
-  const uint64_t bindingBytes =
-      uint64_t(facts.Bindings.size()) *
-      MetadataRecordSize(ShaderArtifactBindingRecord{});
-  const uint64_t typeOffset = bindingOffset + bindingBytes;
-  const uint64_t typeBytes = uint64_t(facts.Types.size()) *
-                             MetadataRecordSize(ShaderArtifactTypeRecord{});
-  const uint64_t rootConstantOffset = typeOffset + typeBytes;
-  const uint64_t rootConstantBytes =
-      uint64_t(facts.RootConstants.size()) *
-      MetadataRecordSize(ShaderArtifactRootConstantRecord{});
-  const uint64_t vertexInputOffset = rootConstantOffset + rootConstantBytes;
-  const uint64_t vertexInputBytes =
-      uint64_t(facts.VertexInputs.size()) *
-      MetadataRecordSize(ShaderArtifactVertexInputRecord{});
-  const uint64_t samplerOffset = vertexInputOffset + vertexInputBytes;
-  const uint64_t samplerBytes =
-      uint64_t(facts.Samplers.size()) *
-      MetadataRecordSize(ShaderArtifactSamplerRecord{});
-  const uint64_t nameOffset = samplerOffset + samplerBytes;
-  std::map<string, WireRange> names;
-  for (const auto &v : contract.EntryPoints)
-    names.emplace(v.Name, WireRange{});
-  for (const auto &v : facts.Bindings)
-    names.emplace(v.Name, WireRange{});
-  for (const auto &v : facts.Types)
-    names.emplace(v.Name, WireRange{});
-  for (const auto &v : facts.RootConstants)
-    names.emplace(v.Name, WireRange{});
-  for (const auto &v : facts.VertexInputs)
-    names.emplace(v.Semantic, WireRange{});
-  uint64_t nameBytes = 0;
-  for (const auto &name : names)
-    nameBytes += name.first.size();
-  const uint64_t rootSignatureOffset = nameOffset + nameBytes;
-  const uint64_t rootSignatureSize = facts.SerializedRootSignature.size();
-  const uint64_t bytecodeOffset = rootSignatureOffset + rootSignatureSize;
-  uint64_t bytecodeSize = 0;
-  for (const auto &stage : stages)
-    bytecodeSize += stage.Bytecode.size();
-  if (bytecodeOffset + bytecodeSize > std::numeric_limits<uint32_t>::max()) {
-    diagnostics.push_back({2125, "metadata exceeds 32-bit wire ranges"});
-    return false;
-  }
-  uint32_t currentNameOffset = static_cast<uint32_t>(nameOffset);
-  for (auto &name : names) {
-    name.second = {currentNameOffset, static_cast<uint32_t>(name.first.size())};
-    currentNameOffset += name.second.Size;
-  }
-  WireEnvelope envelope{};
-  envelope.Magic = radray::shader::kRadRayDxcShaderWireMagic;
-  envelope.SchemaVersion = radray::shader::kRadRayDxcMetadataSchemaVersion;
-  envelope.HeaderSize = 152;
-  envelope.TotalSize = static_cast<uint32_t>(bytecodeOffset + bytecodeSize);
-  envelope.Target = target == RadRayDxcTarget::DXIL ? 0 : 1;
-  envelope.EntryRecords = {static_cast<uint32_t>(entryOffset),
-                           static_cast<uint32_t>(entryBytes)};
-  envelope.BindingRecords = {static_cast<uint32_t>(bindingOffset),
-                             static_cast<uint32_t>(bindingBytes)};
-  envelope.TypeRecords = {static_cast<uint32_t>(typeOffset),
-                          static_cast<uint32_t>(typeBytes)};
-  envelope.RootConstantRecords = {static_cast<uint32_t>(rootConstantOffset),
-                                  static_cast<uint32_t>(rootConstantBytes)};
-  envelope.VertexInputRecords = {static_cast<uint32_t>(vertexInputOffset),
-                                 static_cast<uint32_t>(vertexInputBytes)};
-  envelope.SamplerRecords = {static_cast<uint32_t>(samplerOffset),
-                             static_cast<uint32_t>(samplerBytes)};
-  envelope.RootSignature = {static_cast<uint32_t>(rootSignatureOffset),
-                            static_cast<uint32_t>(rootSignatureSize)};
-  envelope.Bytecode = {static_cast<uint32_t>(bytecodeOffset),
-                       static_cast<uint32_t>(bytecodeSize)};
-  envelope.ToolchainIdentity = kMetadataToolchainIdentity;
-  std::memcpy(envelope.Contract, contract.Hash.Bytes,
-              sizeof(envelope.Contract));
-
-  vector<ShaderArtifactEntryRecord> entries;
-  entries.reserve(contract.EntryPoints.size());
-  uint32_t currentInterfaceOffset = 0;
-  for (size_t index = 0; index < contract.EntryPoints.size(); ++index) {
-    const EntryPoint &entry = contract.EntryPoints[index];
-    ShaderArtifactEntryRecord record{};
-    record.Name = names.find(entry.Name)->second;
-    record.Stage = static_cast<uint8_t>(entry.Stage);
-    record.InterfaceOffset = currentInterfaceOffset;
-    record.InterfaceSize = static_cast<uint32_t>(stages[index].Bytecode.size());
-    currentInterfaceOffset += record.InterfaceSize;
-    entries.push_back(record);
-    envelope.StageMask |=
-        static_cast<uint8_t>(1u << static_cast<uint8_t>(entry.Stage));
-  }
-
-  vector<ShaderArtifactBindingRecord> bindings;
-  bindings.reserve(facts.Bindings.size());
-  for (const MetadataBindingFact &fact : facts.Bindings) {
-    ShaderArtifactBindingRecord record{};
-    record.Name = names.find(fact.Name)->second;
-    record.Group = fact.Group;
-    record.Binding = fact.Binding;
-    record.Type = fact.Type;
-    record.Count = fact.Count;
-    record.StageMask = fact.StageMask;
-    record.Placement = fact.Placement;
-    record.SamplerIndex = fact.SamplerIndex;
-    record.Flags = fact.Flags;
-    record.TypeIndex = fact.TypeIndex;
-    record.BufferByteSize = fact.BufferByteSize;
-    record.InputAttachmentIndex = fact.InputAttachmentIndex;
-    record.InputScalarKind = fact.InputScalarKind;
-    record.MultisampledInput = fact.MultisampledInput;
-    bindings.push_back(record);
-  }
-
-  vector<ShaderArtifactTypeRecord> types;
-  types.reserve(facts.Types.size());
-  for (const MetadataTypeFact &fact : facts.Types) {
-    ShaderArtifactTypeRecord record{};
-    record.Name = names.find(fact.Name)->second;
-    record.ParentIndex = fact.ParentIndex;
-    record.Kind = fact.Kind;
-    record.ElementCount = fact.ElementCount;
-    record.Offset = fact.Offset;
-    record.Size = fact.Size;
-    record.Stride = fact.Stride;
-    record.Flags = fact.Flags;
-    record.TypeIndex = fact.TypeIndex;
-    record.ScalarKind = fact.ScalarKind;
-    record.RowCount = fact.RowCount;
-    record.ColumnCount = fact.ColumnCount;
-    record.ElementKind = fact.ElementKind;
-    record.ElementSize = fact.ElementSize;
-    record.MatrixStride = fact.MatrixStride;
-    types.push_back(record);
-  }
-
-  vector<ShaderArtifactRootConstantRecord> rootConstants;
-  rootConstants.reserve(facts.RootConstants.size());
-  for (const MetadataRootConstantFact &fact : facts.RootConstants) {
-    ShaderArtifactRootConstantRecord record{};
-    record.Name = names.find(fact.Name)->second;
-    record.RegisterSpace = fact.RegisterSpace;
-    record.Register = fact.Register;
-    record.Offset = fact.Offset;
-    record.Size = fact.Size;
-    record.StageMask = fact.StageMask;
-    record.Flags = fact.Flags;
-    record.TypeIndex = fact.TypeIndex;
-    rootConstants.push_back(record);
-  }
-
-  vector<ShaderArtifactVertexInputRecord> vertexInputs;
-  vertexInputs.reserve(facts.VertexInputs.size());
-  for (const MetadataVertexInputFact &fact : facts.VertexInputs) {
-    ShaderArtifactVertexInputRecord record{};
-    record.Semantic = names.find(fact.Semantic)->second;
-    record.SemanticIndex = fact.SemanticIndex;
-    record.Location = fact.Location;
-    record.ComponentType = fact.ComponentType;
-    record.ComponentCount = fact.ComponentCount;
-    record.Flags = fact.Flags;
-    vertexInputs.push_back(record);
-  }
-
-  vector<ShaderArtifactSamplerRecord> samplers;
-  samplers.reserve(facts.Samplers.size());
-  for (const MetadataSamplerFact &fact : facts.Samplers) {
-    ShaderArtifactSamplerRecord record{};
-    record.MagFilter = fact.MagFilter;
-    record.MinFilter = fact.MinFilter;
-    record.MipmapMode = fact.MipmapMode;
-    record.AddressModeU = fact.AddressModeU;
-    record.AddressModeV = fact.AddressModeV;
-    record.AddressModeW = fact.AddressModeW;
-    record.MipLodBias = fact.MipLodBias;
-    record.AnisotropyEnable = fact.AnisotropyEnable;
-    record.MaxAnisotropy = fact.MaxAnisotropy;
-    record.CompareEnable = fact.CompareEnable;
-    record.CompareOp = fact.CompareOp;
-    record.MinLod = fact.MinLod;
-    record.MaxLod = fact.MaxLod;
-    record.BorderColor = fact.BorderColor;
-    record.ReductionMode = fact.ReductionMode;
-    record.Flags = fact.Flags;
-    samplers.push_back(record);
-  }
-
-  const vector<uint8_t> layoutBytes = CanonicalGpuInterface(contract, facts);
-  const Hash128 bytecodeHash = [&]() {
-    vector<uint8_t> bytes;
-    bytes.reserve(bytecodeSize);
-    for (const StageOutput &stage : stages)
-      AppendBytes(bytes, stage.Bytecode);
-    return Digest(bytes, 0x42495445ull);
-  }();
-  const Hash128 pipelineHash =
-      Digest(layoutBytes, 0x4c41594f5554ull + envelope.Target);
-  vector<uint8_t> gpuInput = layoutBytes;
-  for (const StageOutput &stage : stages)
-    AppendBytes(gpuInput, stage.Bytecode);
-  const Hash128 gpuHash = Digest(gpuInput, 0x475055ull + envelope.Target);
-  std::memcpy(envelope.BytecodeDigest, bytecodeHash.Bytes,
-              sizeof(envelope.BytecodeDigest));
-  std::memcpy(envelope.BasePipelineLayoutDigest, pipelineHash.Bytes,
-              sizeof(envelope.BasePipelineLayoutDigest));
-  std::memcpy(envelope.GpuArtifact, gpuHash.Bytes,
-              sizeof(envelope.GpuArtifact));
-
-  vector<uint8_t> encoded;
-  encoded.reserve(envelope.TotalSize);
-  EncodeMetadataEnvelope(envelope, encoded);
-  for (const auto &record : entries)
-    if (!EncodeMetadataRecord(record, encoded)) {
-      diagnostics.push_back(
-          {2125,
-           "metadata field exceeds its wire range or uses reserved bits"});
-      return false;
-    }
-  for (const auto &record : bindings)
-    if (!EncodeMetadataRecord(record, encoded)) {
-      diagnostics.push_back(
-          {2125,
-           "metadata field exceeds its wire range or uses reserved bits"});
-      return false;
-    }
-  for (const auto &record : types)
-    if (!EncodeMetadataRecord(record, encoded)) {
-      diagnostics.push_back(
-          {2125,
-           "metadata field exceeds its wire range or uses reserved bits"});
-      return false;
-    }
-  for (const auto &record : rootConstants)
-    if (!EncodeMetadataRecord(record, encoded)) {
-      diagnostics.push_back(
-          {2125,
-           "metadata field exceeds its wire range or uses reserved bits"});
-      return false;
-    }
-  for (const auto &record : vertexInputs)
-    if (!EncodeMetadataRecord(record, encoded)) {
-      diagnostics.push_back(
-          {2125,
-           "metadata field exceeds its wire range or uses reserved bits"});
-      return false;
-    }
-  for (const auto &record : samplers)
-    if (!EncodeMetadataRecord(record, encoded)) {
-      diagnostics.push_back(
-          {2125,
-           "metadata field exceeds its wire range or uses reserved bits"});
-      return false;
-    }
-  for (const auto &name : names)
-    encoded.insert(encoded.end(), name.first.begin(), name.first.end());
-  AppendBytes(encoded, facts.SerializedRootSignature);
-  for (const auto &stage : stages)
-    AppendBytes(encoded, stage.Bytecode);
-  metadata = std::move(encoded);
-  return true;
+  return ResolveRootParameters(output.Facts, target == RadRayDxcTarget::DXIL,
+                               request.Full, diagnostics);
 }
 
 class RadRayDxcResult : public IRadRayDxcResult {
@@ -4652,6 +3445,9 @@ public:
   }
 
   void AddDiagnostic(uint32_t code, string message) {
+    for (const auto &d : _diagnostics)
+      if (d.Code == code && d.Message == message)
+        return;
     _diagnostics.push_back({code, std::move(message)});
   }
 };
@@ -4814,45 +3610,65 @@ public:
     };
 #ifdef ENABLE_SPIRV_CODEGEN
     WireReader reader(request);
-    uint32_t magic, mappingCount;
-    uint16_t version;
-    uint8_t count, reserved;
-    if (!reader.ReadU32(magic) || magic != radray::shader::kRadRayDxcSpirvImportWireMagic ||
-        !reader.ReadU16(version) || version != radray::shader::kRadRayDxcSpirvImportWireSchemaVersion ||
-        !reader.ReadU8(count) || !count || count > 2 || !reader.ReadU8(reserved) || reserved ||
-        !reader.ReadU32(mappingCount) || mappingCount > kMaxCollectionCount)
+    uint32_t magic, mappingCount, count, environment;
+    uint16_t version, reserved;
+    if (!reader.ReadU32(magic) ||
+        magic != radray::shader::kRadRayDxcSpirvImportWireMagic ||
+        !reader.ReadU16(version) ||
+        version != radray::shader::kRadRayDxcSpirvImportWireSchemaVersion ||
+        !reader.ReadU16(reserved) || reserved || !reader.ReadU32(environment) ||
+        environment > 1 || !reader.ReadU32(count) || !count ||
+        count > kMaxCollectionCount || !reader.ReadU32(mappingCount) ||
+        mappingCount > kMaxCollectionCount)
       return fail("invalid SPIR-V import header");
     VertexSemantics semantics;
     for (uint32_t i = 0; i < mappingCount; ++i) {
       uint32_t location, index;
       string name;
-      if (!reader.ReadU32(location) || !reader.ReadU32(index) || !reader.ReadString(name) ||
-          name.empty() || name.find(char(0)) != string::npos ||
-          !semantics.emplace(location, std::make_pair(std::move(name), index)).second)
+      if (!reader.ReadU32(location) || !reader.ReadU32(index) ||
+          !reader.ReadString(name) || name.empty() ||
+          name.find(char(0)) != string::npos ||
+          !semantics.emplace(location, std::make_pair(std::move(name), index))
+               .second)
         return fail("invalid or duplicate vertex semantic mapping");
     }
     ContractData contract;
     vector<StageOutput> stages(count);
     uint32_t mask = 0;
+    bool library = false;
     for (auto &stage : stages) {
       uint8_t type;
       string entry, error;
-      if (!reader.ReadU8(type) || type > 2 || (mask & (1u << type)) ||
-          !reader.ReadString(entry) || !reader.ReadBytes(stage.Bytecode))
-        return fail("invalid or duplicate SPIR-V stage");
-      auto kind = static_cast<ShaderStage>(type);
-      if (!ImportSpirvStage(stage.Bytecode, kind, entry, semantics, stage.Facts, error))
-        return fail(error.empty() ? "unsupported SPIR-V resource or payload layout" : std::move(error));
-      mask |= 1u << type;
-      contract.EntryPoints.push_back({std::move(entry), kind});
+      if (!reader.ReadU8(type) ||
+          (type >= uint8_t(ShaderStage::Count) &&
+           type != uint8_t(ShaderStage::All)) ||
+          !reader.ReadString(entry) || entry.find(char(0)) != string::npos ||
+          !reader.ReadBytes(stage.Bytecode))
+        return fail("invalid SPIR-V module or entry selector");
+      if (!ReflectSpirv(stage.Bytecode, static_cast<ShaderStage>(type), entry,
+                        semantics, environment, stage.Facts, error))
+        return fail(error.empty() ? "invalid SPIR-V module" : std::move(error));
+      for (const auto &e : stage.Facts.Entries) {
+        const auto kind = static_cast<ShaderStage>(e.Stage);
+        const uint32_t bit = wire::StageBit(kind);
+        library |= (mask & bit) != 0 || kind >= ShaderStage::RayGeneration;
+        mask |= bit;
+        contract.EntryPoints.push_back({e.Name, kind});
+      }
+      library |= stage.Facts.Entries.size() > 1;
     }
-    if (reader.Remaining() || ((mask & 4u) && mask != 4u))
-      return fail("incompatible SPIR-V stages or trailing request bytes");
-    contract.Kind = mask == 4u ? ShaderKind::Compute : ShaderKind::Graphics;
+    if (reader.Remaining())
+      return fail("trailing SPIR-V import bytes");
+    constexpr uint32_t compute = wire::StageBit(ShaderStage::Compute);
+    contract.Kind = library || ((mask & compute) && mask != compute)
+                        ? ShaderKind::Library
+                    : mask == compute ? ShaderKind::Compute
+                                      : ShaderKind::Graphics;
     contract.Hash = MakeContractHash(contract);
     vector<Diagnostic> diagnostics;
     vector<uint8_t> metadata, bytecode;
-    if (!BuildMetadata({}, contract, RadRayDxcTarget::SPIRV, stages, diagnostics, metadata)) {
+    if (!BuildMetadata(contract.Hash, 1, wire::Imported, stages, diagnostics,
+                       metadata)) {
       output->SetStatus(RadRayDxcCompileStatus::TargetFailure);
       for (auto &d : diagnostics)
         output->AddDiagnostic(d.Code, std::move(d.Message));
@@ -4861,7 +3677,8 @@ public:
     for (auto &stage : stages)
       AppendBytes(bytecode, stage.Bytecode);
     output->SetContract(EncodeContract(contract));
-    output->SetLane(RadRayDxcTarget::SPIRV, std::move(bytecode), std::move(metadata));
+    output->SetLane(RadRayDxcTarget::SPIRV, std::move(bytecode),
+                    std::move(metadata));
     output->SetStatus(RadRayDxcCompileStatus::Success);
     return PublishResult(output, result);
 #else
@@ -4981,8 +3798,14 @@ public:
       }
     }
 
-    vector<uint8_t> dxilMetadata;
-    vector<uint8_t> spirvMetadata;
+    vector<StageOutput> dxilModules;
+    vector<EntryPoint> jobs = contract.EntryPoints;
+    if (contract.Kind == ShaderKind::Library &&
+        (parsed.ShaderModel >= 63 || parsed.Stage == ShaderStage::Library ||
+         std::any_of(jobs.begin(), jobs.end(), [](const EntryPoint &e) {
+           return e.Stage >= ShaderStage::RayGeneration;
+         })))
+      jobs = {{string(), ShaderStage::Library}};
     for (const RadRayDxcTarget target :
          {RadRayDxcTarget::DXIL, RadRayDxcTarget::SPIRV}) {
       const uint8_t bit = target == RadRayDxcTarget::DXIL ? 1 : 2;
@@ -4991,7 +3814,7 @@ public:
       vector<Diagnostic> compileDiagnostics;
       vector<StageOutput> stages;
       bool success = true;
-      for (const EntryPoint &entry : contract.EntryPoints) {
+      for (const EntryPoint &entry : jobs) {
         StageOutput stage;
         if (!CompileStage(parsed, target, entry, includePaths, stage,
                           compileDiagnostics)) {
@@ -5011,37 +3834,36 @@ public:
       for (const StageOutput &stage : stages)
         AppendBytes(bytecode, stage.Bytecode);
       vector<uint8_t> metadata;
-      if (!BuildMetadata(parsed, contract, target, stages, compileDiagnostics,
-                         metadata)) {
+      if (!BuildMetadata(contract.Hash, uint32_t(target),
+                         parsed.Full ? uint32_t(wire::FullReflection) : 0u,
+                         stages, compileDiagnostics, metadata)) {
         output->SetStatus(RadRayDxcCompileStatus::TargetFailure);
         output->ClearLanes();
         for (Diagnostic &diagnostic : compileDiagnostics)
           output->AddDiagnostic(diagnostic.Code, std::move(diagnostic.Message));
         return PublishResult(output, result);
       }
-      if (target == RadRayDxcTarget::DXIL)
-        dxilMetadata = metadata;
-      else
-        spirvMetadata = metadata;
-      output->SetLane(target, std::move(bytecode), std::move(metadata));
-    }
-    if (!dxilMetadata.empty() && !spirvMetadata.empty()) {
-      vector<Diagnostic> payloadDiagnostics;
-      if (!LaneTypePayloadsAgree(dxilMetadata, spirvMetadata,
-                                 payloadDiagnostics)) {
+      if (target == RadRayDxcTarget::DXIL) {
+        dxilModules = std::move(stages);
+      } else if (!dxilModules.empty() &&
+                 !CheckLayouts(dxilModules, stages, true, parsed.Full,
+                               compileDiagnostics)) {
         output->SetStatus(RadRayDxcCompileStatus::TargetFailure);
         output->ClearLanes();
-        for (Diagnostic &diagnostic : payloadDiagnostics)
-          output->AddDiagnostic(diagnostic.Code, std::move(diagnostic.Message));
+        for (auto &d : compileDiagnostics)
+          output->AddDiagnostic(d.Code, std::move(d.Message));
         return PublishResult(output, result);
       }
+      for (auto &d : compileDiagnostics)
+        output->AddDiagnostic(d.Code, std::move(d.Message));
+      output->SetLane(target, std::move(bytecode), std::move(metadata));
     }
     output->SetStatus(RadRayDxcCompileStatus::Success);
     return PublishResult(output, result);
   }
 };
 
-} // namespace
+} // namespace radray_dxc
 
 HRESULT CreateRadRayDxcCompiler(REFIID riid, LPVOID *ppv) {
   using radray_dxc::RadRayDxcCompiler;

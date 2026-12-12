@@ -5,11 +5,15 @@ set(RadRayDXC_Headers_FOUND TRUE)
 set(RadRayDXC_Compiler_FOUND TRUE)
 set(RadRayDXC_Validator_FOUND FALSE)
 set(RadRayDXC_CLI_FOUND FALSE)
+set(RadRayDXC_Probe_FOUND FALSE)
+set(RadRayDXC_ABI 6)
+set(RadRayDXC_METADATA_SCHEMA 12)
 
 if (NOT TARGET RadRayDXC::Headers)
   add_library(RadRayDXC::Headers INTERFACE IMPORTED)
   set_target_properties(RadRayDXC::Headers PROPERTIES
-    INTERFACE_INCLUDE_DIRECTORIES "${PACKAGE_PREFIX_DIR}/include")
+    INTERFACE_INCLUDE_DIRECTORIES "${PACKAGE_PREFIX_DIR}/include"
+    INTERFACE_COMPILE_FEATURES cxx_std_17)
 endif()
 
 if ("@WIN32@")
@@ -57,6 +61,16 @@ if (EXISTS "${_dxc_cli}")
   set(RadRayDXC_CLI_FOUND TRUE)
 endif()
 
+set(_dxc_probe "${PACKAGE_PREFIX_DIR}/bin/radray_wire_probe@CMAKE_EXECUTABLE_SUFFIX@")
+if (EXISTS "${_dxc_probe}")
+  if (NOT TARGET RadRayDXC::Probe)
+    add_executable(RadRayDXC::Probe IMPORTED)
+    set_target_properties(RadRayDXC::Probe PROPERTIES IMPORTED_LOCATION "${_dxc_probe}")
+  endif()
+  set(RadRayDXC_Probe_FOUND TRUE)
+endif()
+
+unset(_dxc_probe)
 unset(_dxc_library_dir)
 unset(_dxc_compiler)
 unset(_dxc_validator)

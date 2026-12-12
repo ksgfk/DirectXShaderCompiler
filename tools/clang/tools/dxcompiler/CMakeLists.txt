@@ -129,8 +129,8 @@ if (ENABLE_SPIRV_CODEGEN)
 else()
   list(APPEND HLSL_IGNORE_SOURCES dxcradrayimport.cpp)
 endif()
-add_clang_library(dxcompiler SHARED ${SOURCES} dxcradray.cpp)
-add_dependencies(dxcompiler TablegenHLSLOptions) 
+add_clang_library(dxcompiler SHARED ${SOURCES} dxcradray.cpp dxcradraywire.cpp dxcradraydxil.cpp)
+add_dependencies(dxcompiler TablegenHLSLOptions RadRayMetadataGen)
 if (MSVC)
   # No DxcEtw on non-Windows platforms.
   add_dependencies(dxcompiler DxcEtw)
@@ -174,12 +174,20 @@ add_custom_target(install-dxcompiler
           -DCMAKE_INSTALL_COMPONENT=dxcompiler
           -P "${CMAKE_BINARY_DIR}/cmake_install.cmake")
 
-if (HLSL_INCLUDE_TESTS)
-  add_executable(radray_wire_probe
-    ${LLVM_MAIN_SRC_DIR}/utils/radray_wire_probe.cpp)
-  llvm_update_compile_flags(radray_wire_probe)
-  target_link_libraries(radray_wire_probe PRIVATE dxcompiler)
-  set_output_directory(radray_wire_probe
-    ${LLVM_RUNTIME_OUTPUT_INTDIR} ${LLVM_LIBRARY_OUTPUT_INTDIR})
-  set_target_properties(radray_wire_probe PROPERTIES FOLDER "Clang tests")
+# The probe is also an SDK client, including in builds without the test suite.
+add_executable(radray_wire_probe ${LLVM_MAIN_SRC_DIR}/utils/radray_wire_probe.cpp)
+add_dependencies(radray_wire_probe RadRayMetadataGen)
+llvm_update_compile_flags(radray_wire_probe)
+target_link_libraries(radray_wire_probe PRIVATE dxcompiler)
+set_output_directory(radray_wire_probe
+  ${LLVM_RUNTIME_OUTPUT_INTDIR} ${LLVM_LIBRARY_OUTPUT_INTDIR})
+set_target_properties(radray_wire_probe PROPERTIES FOLDER "Clang executables")
+if (UNIX AND NOT APPLE)
+  set_target_properties(radray_wire_probe PROPERTIES
+    INSTALL_RPATH "$ORIGIN/../lib${LLVM_LIBDIR_SUFFIX}")
 endif()
+install(TARGETS radray_wire_probe RUNTIME DESTINATION bin COMPONENT radray_wire_probe)
+add_custom_target(install-radray_wire_probe
+  DEPENDS radray_wire_probe
+  COMMAND "${CMAKE_COMMAND}" -DCMAKE_INSTALL_COMPONENT=radray_wire_probe
+          -P "${CMAKE_BINARY_DIR}/cmake_install.cmake")

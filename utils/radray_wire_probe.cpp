@@ -1,88 +1,38 @@
-// Lit test driver for the RadRay DXC extension. Drives DiscoverSourceContract
-// plus CompileVariant against a source file and prints the decoded schema 11
-// wire so the compiler-side contract can be verified without the RadRay tree.
-// Build and run through the check-radray CMake target.
-
-#ifdef _WIN32
-#include <windows.h>
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+// Standalone schema 12 SDK consumer and lit test driver.
+#ifndef NOMINMAX
+#define NOMINMAX
 #endif
+#include "dxc/radray_requests.h"
 
-#include "dxc/dxcapi_radrayext.h"
-
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
+#include <iterator>
+#include <memory>
 #include <string>
 #include <vector>
 
-using radray::shader::CLSID_RadRayDxcCompiler;
-using radray::shader::IRadRayDxcCompiler;
-using radray::shader::IRadRayDxcResult;
-using radray::shader::RadRayDxcBlobView;
-using radray::shader::RadRayDxcCompileStatus;
-using radray::shader::RadRayDxcDiagnosticView;
-using radray::shader::RadRayDxcIncludePathListView;
-using radray::shader::RadRayDxcLaneView;
-using radray::shader::RadRayDxcTarget;
-
+using namespace radray::shader;
+namespace md = radray::shader::metadata;
 namespace {
-
-void AppendU8(std::vector<uint8_t> &bytes, uint8_t value) {
-  bytes.push_back(value);
-}
-
-void AppendU16(std::vector<uint8_t> &bytes, uint16_t value) {
-  bytes.push_back(static_cast<uint8_t>(value));
-  bytes.push_back(static_cast<uint8_t>(value >> 8));
-}
-
-void AppendU32(std::vector<uint8_t> &bytes, uint32_t value) {
-  for (int shift = 0; shift < 32; shift += 8)
-    bytes.push_back(static_cast<uint8_t>(value >> shift));
-}
-
-void AppendBlob(std::vector<uint8_t> &bytes, const std::string &value) {
-  AppendU32(bytes, static_cast<uint32_t>(value.size()));
-  bytes.insert(bytes.end(), value.begin(), value.end());
-}
-
-struct Wire {
-  const uint8_t *Data{nullptr};
-  uint32_t Size{0};
-
-  uint32_t U32(uint32_t offset) const {
-    uint32_t value = 0;
-    for (size_t i = 0; i < sizeof(value); ++i)
-      value |= uint32_t(Data[offset + i]) << (i * 8);
-    return value;
-  }
-  uint16_t U16(uint32_t offset) const {
-    uint16_t value = 0;
-    for (size_t i = 0; i < sizeof(value); ++i)
-      value |= uint32_t(Data[offset + i]) << (i * 8);
-    return value;
-  }
-  float F32(uint32_t offset) const {
-    float value = 0.0f;
-    const uint32_t bits = U32(offset);
-    std::memcpy(&value, &bits, sizeof(value));
-    return value;
-  }
-  std::string Text(uint32_t offset) const {
-    const uint32_t start = U32(offset);
-    const uint32_t size = U32(offset + 4);
-    if (start + size > Size)
-      return std::string("<bad-name-range>");
-    return std::string(reinterpret_cast<const char *>(Data + start), size);
-  }
-};
+using std::string;
+using std::vector;
 
 const char *KindName(uint32_t kind) {
   static const char *const kNames[] = {
-      "Unknown",       "CBuffer",          "TypedBuffer",
-      "RWTypedBuffer", "StructuredBuffer", "RWStructuredBuffer",
-      "RawBuffer",     "RWRawBuffer",      "Texture",
-      "RWTexture",     "Sampler", "InputAttachment"};
+      "Unknown",          "CBuffer",
+      "TypedBuffer",      "RWTypedBuffer",
+      "StructuredBuffer", "RWStructuredBuffer",
+      "RawBuffer",        "RWRawBuffer",
+      "Texture",          "RWTexture",
+      "Sampler",          "InputAttachment",
+      "TextureBuffer",    "AccelerationStructure",
+      "FeedbackTexture",  "CombinedImageSampler",
+      "CounterBuffer",    "StorageBuffer",
+      "RWStorageBuffer"};
   return kind < sizeof(kNames) / sizeof(kNames[0]) ? kNames[kind] : "?";
 }
 
@@ -98,15 +48,10 @@ const char *PlacementName(uint32_t placement) {
     return "?";
   }
 }
-std::string PayloadName(const Wire &wire, uint32_t typeOffset,
-                        uint32_t typeBytes, uint32_t typeIndex) {
-  constexpr uint32_t kNoType = 0xffffffffu;
-  constexpr uint32_t kTypeStride = 44u;
-  if (typeIndex == kNoType)
-    return std::string("none");
-  if ((typeBytes % kTypeStride) != 0 || typeIndex >= typeBytes / kTypeStride)
-    return std::string("bad-index");
-  return wire.Text(typeOffset + typeIndex * kTypeStride);
+string PayloadName(const md::Reader &reader, uint32_t index) {
+  md::Type t;
+  return reader.Get(index, t) && t.Name.Size ? string(reader.String(t.Name))
+                                             : "none";
 }
 
 const char *TypeKindName(uint32_t kind) {
@@ -121,6 +66,10 @@ const char *TypeKindName(uint32_t kind) {
     return "Struct";
   case 5:
     return "Array";
+  case 6:
+    return "Pointer";
+  case 7:
+    return "Opaque";
   default:
     return "?";
   }
@@ -158,276 +107,565 @@ bool SameLaneMetadata(IRadRayDxcResult *left, IRadRayDxcResult *right,
                      leftLane.Metadata.Size) == 0;
 }
 
-void PrintLane(const char *label, RadRayDxcLaneView lane) {
-  Wire wire{lane.Metadata.Data, lane.Metadata.Size};
-  std::printf("\n=== %s lane: metadata %u bytes, bytecode %u bytes ===\n",
-              label, lane.Metadata.Size, lane.Bytecode.Size);
-  if (wire.Size < 152) {
-    std::printf("  metadata too small for a schema 11 envelope\n");
-    return;
+void Quoted(std::string_view s) {
+  std::putchar('"');
+  for (unsigned char ch : s) {
+    if (ch == '"' || ch == '\\')
+      std::printf("\\%c", ch);
+    else if (ch < 32)
+      std::printf("\\u%04x", unsigned(ch));
+    else
+      std::putchar(ch);
   }
-  std::printf("  schema=%u headerSize=%u total=%u target=%u stageMask=0x%x\n",
-              wire.U16(4), wire.U16(6), wire.U32(8), wire.Data[12],
-              wire.Data[13]);
-  std::printf("  toolchain=0x%08x%08x\n", wire.U32(84), wire.U32(80));
-  const uint32_t bindingOffset = wire.U32(24);
-  const uint32_t bindingBytes = wire.U32(28);
-  const uint32_t typeOffset = wire.U32(32);
-  const uint32_t typeBytes = wire.U32(36);
-  const uint32_t rootConstantOffset = wire.U32(40);
-  const uint32_t rootConstantBytes = wire.U32(44);
-  const uint32_t samplerOffset = wire.U32(56);
-  const uint32_t samplerBytes = wire.U32(60);
-  const uint32_t rootSignatureBytes = wire.U32(68);
-  std::printf("  rootSignature=%u bytes\n", rootSignatureBytes);
+  std::putchar('"');
+}
 
-  std::printf("  bindings (%u):\n", bindingBytes / 36);
-  for (uint32_t offset = bindingOffset; offset < bindingOffset + bindingBytes;
-       offset += 36) {
-    const std::string payload =
-        PayloadName(wire, typeOffset, typeBytes, wire.U32(offset + 28));
+void Hex(const uint8_t *bytes, uint32_t size) {
+  std::putchar('"');
+  for (uint32_t i = 0; i < size; ++i)
+    std::printf("%02x", unsigned(bytes[i]));
+  std::putchar('"');
+}
+
+void Records(const md::Reader &reader, bool json) {
+  md::VisitTables([&](auto row) {
+    const uint32_t n = reader.Count(row.Table);
+    if (json)
+      std::printf(",\"%s\":[", row.TableName);
+    for (uint32_t i = 0; i < n; ++i) {
+      reader.Get(i, row);
+      if (json)
+        std::printf("%s{", i ? "," : "");
+      else
+        std::printf("  %s[%u]", row.TableName, i);
+      bool comma = false;
+      md::VisitFields(row,
+                      [&](md::FieldKind kind, const char *key, auto value) {
+                        if (json)
+                          std::printf("%s\"%s\":", comma ? "," : "", key);
+                        else
+                          std::printf(" %s=", key);
+                        comma = true;
+                        using T = decltype(value);
+                        if constexpr (std::is_same_v<T, md::Range>) {
+                          if (kind == md::FieldKind::String) {
+                            Quoted(reader.String(value));
+                          } else if (kind == md::FieldKind::Bytes) {
+                            const auto data = reader.Bytes(value);
+                            Hex(data.Data, data.Size);
+                          } else {
+                            std::putchar('[');
+                            for (uint32_t j = 0; j < value.Size; ++j) {
+                              uint32_t word = 0;
+                              reader.Word(value, j, word);
+                              std::printf("%s%u", j ? "," : "", word);
+                            }
+                            std::putchar(']');
+                          }
+                        } else if constexpr (std::is_same_v<T, float>) {
+                          if (std::isfinite(value))
+                            std::printf("%.9g", double(value));
+                          else
+                            Quoted(std::to_string(value));
+                        } else {
+                          std::printf("%u", value);
+                        }
+                      });
+      std::printf(json ? "}" : "\n");
+    }
+    if (json)
+      std::putchar(']');
+  });
+}
+
+void Summary(const md::Reader &r) {
+  uint32_t rootBytes = 0;
+  for (uint32_t i = 0; i < r.Count<md::Root>(); ++i) {
+    md::Root root;
+    r.Get(i, root);
+    rootBytes += root.Serialized.Size;
+  }
+  std::printf("  rootSignature=%u bytes\n", rootBytes);
+  for (uint32_t i = 0; i < r.Count<md::Entry>(); ++i) {
+    md::Entry e;
+    r.Get(i, e);
+    std::printf("  entry=%s stage=%s module=%u\n",
+                string(r.String(e.Name)).c_str(), md::StageNames[e.Stage],
+                e.ModuleIndex);
+  }
+  std::printf("  bindings (%u):\n", r.Count<md::Binding>());
+  for (uint32_t i = 0; i < r.Count<md::Binding>(); ++i) {
+    md::Binding b;
+    r.Get(i, b);
     std::printf("    %-16s group=%u binding=%u kind=%-18s count=%u "
                 "stages=0x%x placement=%-14s sampler=%d flags=0x%x "
                 "payload=%s\n",
-                wire.Text(offset).c_str(), wire.U32(offset + 8),
-                wire.U32(offset + 12), KindName(wire.U32(offset + 16) & 15u),
-                wire.U32(offset + 20), (wire.U32(offset + 16) >> 4) & 7u,
-                PlacementName((wire.U32(offset + 16) >> 7) & 3u),
-                static_cast<int32_t>(wire.U32(offset + 24)), 0u,
-                payload.c_str());
-    if ((wire.U32(offset + 16) & 15u) == 11u)
-      std::printf("      input=%u scalar=%s ms=%u\n", wire.U32(offset + 32),
-                  ScalarKindName((wire.U32(offset + 16) >> 9) & 7u),
-                  (wire.U32(offset + 16) >> 12) & 1u);
+                string(r.String(b.Name)).c_str(), b.Group, b.Binding,
+                KindName(b.Type), b.Count, b.StageMask,
+                PlacementName(b.Placement), int32_t(b.SamplerIndex), b.Flags,
+                PayloadName(r, b.TypeIndex).c_str());
+    if (b.Type == uint32_t(md::BindingKind::InputAttachment))
+      std::printf("      input=%u scalar=%s ms=%u\n", b.InputAttachmentIndex,
+                  ScalarKindName(b.InputScalarKind), b.MultisampledInput);
   }
-
-  constexpr uint32_t kTypeStride = 44u;
-  std::printf("  types (%u):\n", typeBytes / kTypeStride);
-  for (uint32_t offset = typeOffset; offset < typeOffset + typeBytes;
-       offset += kTypeStride) {
-    const uint32_t parent = wire.U32(offset + 8);
-    const uint32_t packed = wire.U32(offset + 12);
-    const uint32_t kind = packed & 7u;
-    const uint32_t typeIndex = wire.U32(offset + 32);
+  std::printf("  types (%u):\n", r.Count<md::Type>());
+  for (uint32_t i = 0; i < r.Count<md::Type>(); ++i) {
+    md::Type t;
+    r.Get(i, t);
     std::printf("    %-16s parent=%d kind=%-6s count=%u offset=%u size=%u "
                 "stride=%u flags=0x%x scalar=%s rows=%u cols=%u nested=%s "
                 "element=%s elementSize=%u matrixStride=%u\n",
-                wire.Text(offset).c_str(), static_cast<int32_t>(parent),
-                TypeKindName(kind), wire.U32(offset + 16),
-                wire.U32(offset + 20), wire.U32(offset + 24),
-                wire.U32(offset + 28), (packed >> 15) & 1u,
-                ScalarKindName((packed >> 6) & 7u), (packed >> 9) & 7u,
-                (packed >> 12) & 7u,
-                PayloadName(wire, typeOffset, typeBytes, typeIndex).c_str(),
-                TypeKindName((packed >> 3) & 7u), wire.U32(offset + 36),
-                wire.U32(offset + 40));
+                string(r.String(t.Name)).c_str(), int32_t(t.ParentIndex),
+                TypeKindName(t.Kind), t.ElementCount, t.Offset, t.Size,
+                t.Stride, t.Flags, ScalarKindName(t.ScalarKind), t.RowCount,
+                t.ColumnCount, PayloadName(r, t.TypeIndex).c_str(),
+                TypeKindName(t.ElementKind), t.ElementSize, t.MatrixStride);
   }
-
-  std::printf("  root constants (%u):\n", rootConstantBytes / 32);
-  for (uint32_t offset = rootConstantOffset;
-       offset < rootConstantOffset + rootConstantBytes; offset += 32) {
-    const std::string payload =
-        PayloadName(wire, typeOffset, typeBytes, wire.U32(offset + 28));
+  std::printf("  root constants (%u):\n", r.Count<md::Push>());
+  for (uint32_t i = 0; i < r.Count<md::Push>(); ++i) {
+    md::Push p;
+    r.Get(i, p);
     std::printf("    %-16s space=%u register=%u offset=%u size=%u stages=0x%x "
                 "flags=0x%x payload=%s\n",
-                wire.Text(offset).c_str(), wire.U32(offset + 8),
-                wire.U32(offset + 12), wire.U32(offset + 16),
-                wire.U32(offset + 20), wire.U32(offset + 24) & 7u,
-                (wire.U32(offset + 24) >> 3) & 1u, payload.c_str());
+                string(r.String(p.Name)).c_str(), p.RegisterSpace, p.Register,
+                p.Offset, p.Size, p.StageMask, p.Flags,
+                PayloadName(r, p.TypeIndex).c_str());
   }
-
-  std::printf("  samplers (%u):\n", samplerBytes / 20);
-  for (uint32_t offset = samplerOffset; offset < samplerOffset + samplerBytes;
-       offset += 20) {
-    const auto packed = wire.U32(offset);
+  std::printf("  samplers (%u):\n", r.Count<md::Sampler>());
+  for (uint32_t i = 0; i < r.Count<md::Sampler>(); ++i) {
+    md::Sampler s;
+    r.Get(i, s);
     std::printf(
         "    mag=%u min=%u mip=%u addr=%u/%u/%u bias=%.1f aniso=%u/%.1f "
         "cmp=%u/%u lod=%.1f..%.1f border=%u reduction=%u flags=0x%x\n",
-        packed & 1u, (packed >> 1) & 1u, (packed >> 2) & 1u, (packed >> 3) & 7u,
-        (packed >> 6) & 7u, (packed >> 9) & 7u, wire.F32(offset + 4),
-        (packed >> 12) & 1u, wire.F32(offset + 8), (packed >> 13) & 1u,
-        (packed >> 14) & 7u, wire.F32(offset + 12), wire.F32(offset + 16),
-        (packed >> 17) & 7u, (packed >> 20) & 3u, (packed >> 22) & 1u);
+        s.MagFilter, s.MinFilter, s.MipmapMode, s.AddressModeU, s.AddressModeV,
+        s.AddressModeW, s.MipLodBias, s.AnisotropyEnable, s.MaxAnisotropy,
+        s.CompareEnable, s.CompareOp, s.MinLod, s.MaxLod, s.BorderColor,
+        s.ReductionMode, s.Flags);
   }
 }
 
-void PrintDiagnostics(IRadRayDxcResult *result) {
+bool Dump(const string &path, RadRayDxcBlobView blob) {
+  std::ofstream file(path, std::ios::binary);
+  file.write(reinterpret_cast<const char *>(blob.Data), blob.Size);
+  return file.good();
+}
+
+bool PrintLane(RadRayDxcLaneView lane, bool json, const string &prefix) {
+  md::Reader r;
+  if (!r.Open(lane.Metadata) || !r.VerifyDigests() ||
+      r.Info().Target != uint32_t(lane.Target) ||
+      lane.Bytecode.Size != r.Count(md::Section::Bytecode)) {
+    std::fprintf(stderr, "invalid metadata or bytecode sizes\n");
+    return false;
+  }
+  const auto &h = r.Info();
+  const char *label = h.Target ? "SPIRV" : "DXIL";
+  for (uint32_t i = 0; i < r.Count<md::Module>(); ++i) {
+    md::Module m;
+    r.Get(i, m);
+    const auto code = r.Bytecode(m);
+    if (std::memcmp(lane.Bytecode.Data + m.BytecodeOffset, code.Data,
+                    code.Size))
+      return false;
+    if (!prefix.empty() &&
+        !Dump(prefix + "." + label + "." + std::to_string(i) +
+                  (h.Target ? ".spv" : ".dxil"),
+              code))
+      return false;
+  }
+  if (!prefix.empty() && !Dump(prefix + "." + label + ".rrmd", lane.Metadata))
+    return false;
+  if (json) {
+    std::printf("{\"Target\":%u,\"StageMask\":%u,\"Flags\":%u,\"TotalSize\":%u,"
+                "\"ToolchainIdentity\":%llu",
+                h.Target, h.StageMask, h.Flags, h.TotalSize,
+                static_cast<unsigned long long>(h.ToolchainIdentity));
+  } else {
+    std::printf("\n=== %s lane: metadata %u bytes, bytecode %u bytes ===\n",
+                label, lane.Metadata.Size, lane.Bytecode.Size);
+    std::printf("  schema=%u headerSize=%u total=%u target=%u stageMask=0x%x\n",
+                kRadRayDxcMetadataSchemaVersion, md::HeaderSize, h.TotalSize,
+                h.Target, h.StageMask);
+    std::printf("  toolchain=0x%016llx\n",
+                static_cast<unsigned long long>(h.ToolchainIdentity));
+    Summary(r);
+  }
+  const auto hash = [&](const char *name, const RadRayDxcHash128 &value) {
+    std::printf(json ? ",\"%s\":" : "  %s=", name);
+    Hex(value.Bytes, 16);
+    if (!json)
+      std::putchar('\n');
+  };
+  hash("Contract", h.Contract);
+  hash("BytecodeDigest", h.BytecodeDigest);
+  hash("BasePipelineLayoutDigest", h.BasePipelineLayoutDigest);
+  hash("GpuArtifact", h.GpuArtifact);
+  hash("ReflectionDigest", h.ReflectionDigest);
+  Records(r, json);
+  if (json)
+    std::putchar('}');
+  return true;
+}
+
+bool Read(const string &path, string &bytes) {
+  std::ifstream input(path, std::ios::binary);
+  if (!input)
+    return false;
+  bytes.assign(std::istreambuf_iterator<char>(input), {});
+  return !input.bad();
+}
+
+RadRayDxcBlobView View(const vector<uint8_t> &v) {
+  return {v.data(), uint32_t(v.size())};
+}
+
+struct Release {
+  void operator()(IUnknown *p) const {
+    if (p)
+      p->Release();
+  }
+};
+using Result = std::unique_ptr<IRadRayDxcResult, Release>;
+
+md::Stage ParseStage(const string &name) {
+  for (uint32_t i = 0; i < uint32_t(md::Stage::Count); ++i)
+    if (name == md::StageNames[i] || name == md::Profiles[i])
+      return name == "lib" ? md::Stage::Library : md::Stage(i);
+  return md::Stage::Count;
+}
+
+bool ParseNumber(const string &text, uint32_t &result) {
+  if (text.empty() || text.find_first_not_of("0123456789") != string::npos)
+    return false;
+  const auto n = std::strtoull(text.c_str(), nullptr, 10);
+  if (n > UINT32_MAX)
+    return false;
+  result = uint32_t(n);
+  return true;
+}
+
+struct Options {
+  RadRaySourceRequest source;
+  RadRaySpirvRequest spirv;
+  string prefix;
+  bool json = false;
+  bool import = false;
+  bool discoverOnly = false;
+  vector<string> paths, includePaths;
+
+  bool parse(int argc, char **argv) {
+    if (argc < 2)
+      return false;
+    source.SourceName = "probe.hlsl";
+    source.WarningsAsErrors = true;
+    paths.push_back(argv[1]);
+    unsigned positional = 0;
+    for (int i = 2; i < argc; ++i) {
+      const string a(argv[i]);
+      if (a == "--json")
+        json = true;
+      else if (a == "--discover")
+        discoverOnly = true;
+      else if (a == "--debug-info")
+        source.DebugInfo = true;
+      else if (a == "--all-resources-bound")
+        source.AllResourcesBound = true;
+      else if (a == "--include" && i + 1 < argc)
+        includePaths.emplace_back(argv[++i]);
+      else if (a == "--hlsl" && i + 1 < argc) {
+        const string language = argv[++i];
+        if (language == "202x")
+          source.HlslVersion = kRadRayDxcHlsl202x;
+        else if (!ParseNumber(language, source.HlslVersion))
+          return false;
+      } else if (a == "--full")
+        source.Mode = RadRayReflectionMode::FullReflection;
+      else if (a == "--16bit")
+        source.Enable16BitTypes = true;
+      else if (a == "--vulkan13")
+        source.Environment = RadRayVulkanEnvironment::Vulkan13;
+      else if (a == "--allow-warnings")
+        source.WarningsAsErrors = false;
+      else if (a == "--no-opt")
+        source.Optimize = false;
+      else if (a == "--library")
+        source.Stage = md::Stage::Library;
+      else if (a == "--stage" && i + 1 < argc)
+        source.Stage = ParseStage(argv[++i]);
+      else if (a == "--entry" && i + 1 < argc)
+        source.Entry = argv[++i];
+      else if (a == "--dump-prefix" && i + 1 < argc)
+        prefix = argv[++i];
+      else if (a == "--module" && i + 1 < argc)
+        paths.push_back(argv[++i]);
+      else if (a == "--map" && i + 3 < argc) {
+        uint32_t loc, index;
+        if (!ParseNumber(argv[++i], loc))
+          return false;
+        string name = argv[++i];
+        if (!ParseNumber(argv[++i], index))
+          return false;
+        spirv.Mappings.push_back({loc, index, name});
+      } else if (a == "--import" || a == "--import-all") {
+        import = true;
+      } else if (a.find("--import-") == 0) {
+        import = true;
+        source.Stage = ParseStage(a.substr(9));
+      } else if ((a == "--define" || a == "--keyword") && i + 1 < argc) {
+        string pair = argv[++i];
+        size_t k = pair.find('=');
+        auto &dest = a == "--define" ? source.Defines : source.Assignments;
+        dest.emplace_back(pair.substr(0, k),
+                          k == string::npos ? "1" : pair.substr(k + 1));
+      } else if (positional < 2) {
+        uint32_t value;
+        if (!ParseNumber(a, value))
+          return false;
+        if (positional++ == 0)
+          source.ShaderModel = uint32_t(value);
+        else if (value >= 1 && value <= 3)
+          source.Targets = uint8_t(value);
+        else
+          return false;
+      } else
+        return false;
+    }
+    if (source.Stage == md::Stage::Count)
+      return false;
+    if (!import)
+      return spirv.Mappings.empty() && paths.size() == 1 &&
+             Read(paths[0], source.Source);
+    if (discoverOnly || positional || !source.Assignments.empty() ||
+        !source.Defines.empty() || !includePaths.empty())
+      return false;
+    source.Targets = 2;
+    spirv.Environment = source.Environment;
+    for (const auto &path : paths) {
+      string bytes;
+      if (!Read(path, bytes))
+        return false;
+      spirv.Modules.push_back({vector<uint8_t>(bytes.begin(), bytes.end()),
+                               source.Stage, source.Entry});
+    }
+    return true;
+  }
+};
+
+void PrintContract(const RadRaySourceContract &contract, bool json) {
+  std::printf(json ? ",\"SourceContract\":{\"Kind\":%u,\"Hash\":"
+                   : "contract kind=%u hash=",
+              uint32_t(contract.Kind));
+  Hex(contract.Hash.Bytes, 16);
+  std::printf(json ? ",\"Keywords\":[" : "\n");
+  bool comma = false;
+  for (const auto &k : contract.Keywords) {
+    if (json)
+      std::printf("%s{\"Name\":", comma ? "," : "");
+    else
+      std::printf("  keyword ");
+    Quoted(k.Name);
+    std::printf(json ? ",\"Values\":[" : " [");
+    for (size_t v = 0; v < k.Values.size(); ++v) {
+      if (v)
+        std::putchar(',');
+      Quoted(k.Values[v]);
+    }
+    std::printf(json ? "]}" : "]\n");
+    comma = true;
+  }
+  if (json)
+    std::printf("],\"Entries\":[");
+  comma = false;
+  for (const auto &entry : contract.Entries) {
+    if (json)
+      std::printf("%s{\"Stage\":%u,\"Name\":", comma ? "," : "",
+                  uint32_t(entry.Stage));
+    else
+      std::printf("  %s ", md::StageNames[uint8_t(entry.Stage)]);
+    Quoted(entry.Name);
+    std::putchar(json ? '}' : '\n');
+    comma = true;
+  }
+  if (json)
+    std::printf("]}");
+}
+
+int Report(IRadRayDxcResult *result, const Options &o, bool deterministic) {
+  RadRayDxcCompileStatus status{};
+  if (FAILED(result->GetStatus(&status)))
+    return 2;
+  if (o.json)
+    std::printf("{\"Abi\":%u,\"Schema\":%u,\"Status\":%u,\"Deterministic\":%s,"
+                "\"Diagnostics\":[",
+                kRadRayDxcAbiVersion, kRadRayDxcMetadataSchemaVersion,
+                uint32_t(status), deterministic ? "true" : "false");
   uint32_t count = 0;
-  if (FAILED(result->GetDiagnosticCount(&count)) || count == 0)
-    return;
-  std::printf("  diagnostics (%u):\n", count);
-  for (uint32_t index = 0; index < count; ++index) {
-    RadRayDxcDiagnosticView diagnostic{};
-    if (FAILED(result->GetDiagnostic(index, &diagnostic)))
-      continue;
-    std::printf("    [%u] %.*s\n", diagnostic.Code,
-                static_cast<int>(diagnostic.MessageUtf8.Size),
-                reinterpret_cast<const char *>(diagnostic.MessageUtf8.Data));
+  result->GetDiagnosticCount(&count);
+  for (uint32_t i = 0; i < count; ++i) {
+    RadRayDxcDiagnosticView d;
+    if (FAILED(result->GetDiagnostic(i, &d)))
+      return 2;
+    std::string_view text(reinterpret_cast<const char *>(d.MessageUtf8.Data),
+                          d.MessageUtf8.Size);
+    if (o.json) {
+      std::printf("%s{\"Code\":%u,\"Message\":", i ? "," : "", d.Code);
+      Quoted(text);
+      std::putchar('}');
+    } else
+      std::printf("[%u] %s\n", d.Code, string(text).c_str());
   }
+  if (o.json)
+    std::putchar(']');
+  bool ok = deterministic && status == RadRayDxcCompileStatus::Success;
+  if (ok) {
+    RadRayDxcBlobView blob{};
+    RadRaySourceContract contract;
+    if (FAILED(result->GetContractBlob(&blob)) || !contract.Open(blob) ||
+        (!o.prefix.empty() && !Dump(o.prefix + ".contract", blob)))
+      return 2;
+    PrintContract(contract, o.json);
+  }
+  if (o.json)
+    std::printf(",\"Lanes\":[");
+  bool comma = false;
+  if (ok && !o.discoverOnly) {
+    if (!o.json)
+      std::printf("metadata deterministic=yes\n");
+    for (uint32_t t = 0; t < 2; ++t) {
+      RadRayDxcLaneView lane{};
+      const bool present =
+          SUCCEEDED(result->GetTargetLane(RadRayDxcTarget(t), &lane));
+      if (present != bool(o.source.Targets & (1u << t)))
+        ok = false;
+      if (!present)
+        continue;
+      if (o.import) {
+        size_t offset = 0;
+        for (const auto &m : o.spirv.Modules) {
+          if (m.Bytecode.size() > lane.Bytecode.Size - offset ||
+              std::memcmp(lane.Bytecode.Data + offset, m.Bytecode.data(),
+                          m.Bytecode.size()))
+            return 1;
+          offset += m.Bytecode.size();
+        }
+        if (offset != lane.Bytecode.Size)
+          return 1;
+      }
+      if (comma && o.json)
+        std::putchar(',');
+      if (!PrintLane(lane, o.json, o.prefix))
+        ok = false;
+      comma = true;
+    }
+  }
+  if (o.json)
+    std::printf("]}\n");
+  return ok ? 0 : 1;
 }
-
 } // namespace
 
 int main(int argc, char **argv) {
-  if (argc < 2) {
-    std::printf(
-        "usage: radray_wire_probe <source.hlsl> [shaderModel] [targetMask]\n"
-        "       radray_wire_probe <module.spv> --import-compute|--import-pixel\n"
-        "  targetMask: 1 = DXIL, 2 = SPIR-V, 3 = both (default)\n");
+  Options o;
+  if (!o.parse(argc, argv)) {
+    std::fprintf(
+        stderr,
+        "usage: radray_wire_probe <source.hlsl> [shaderModel] [targetMask] "
+        "[--full] [--stage <stage> --entry <name> | --library] [--16bit] "
+        "[--allow-warnings] [--no-opt] [--define NAME=VALUE] [--keyword "
+        "NAME=VALUE] "
+        "[--discover] [--debug-info] [--all-resources-bound] [--hlsl YEAR] "
+        "[--include PATH]\n"
+        "       radray_wire_probe <module.spv> --import[-<stage>] [--entry "
+        "<name>] "
+        "[--module <extra.spv>] [--map <location> <semantic> <index>]\n"
+        "       common options: [--vulkan13] [--json] [--dump-prefix "
+        "<path>]\n");
     return 2;
   }
-  const uint32_t shaderModel =
-      argc >= 3 ? static_cast<uint32_t>(std::atoi(argv[2])) : 60u;
-
-  std::string source;
-  if (FILE *file = std::fopen(argv[1], "rb")) {
-    char buffer[4096];
-    size_t read = 0;
-    while ((read = std::fread(buffer, 1, sizeof(buffer), file)) != 0)
-      source.append(buffer, read);
-    std::fclose(file);
-  } else {
-    std::printf("cannot open %s\n", argv[1]);
+  IRadRayDxcCompiler *raw = nullptr;
+  if (FAILED(DxcCreateInstance(CLSID_RadRayDxcCompiler, IID_IRadRayDxcCompiler,
+                               reinterpret_cast<void **>(&raw))) ||
+      !raw)
     return 2;
-  }
-
-  IRadRayDxcCompiler *compiler = nullptr;
-  if (FAILED(DxcCreateInstance(CLSID_RadRayDxcCompiler,
-                               radray::shader::IID_IRadRayDxcCompiler,
-                               reinterpret_cast<void **>(&compiler)))) {
-    std::printf("cannot create the RadRay DXC compiler\n");
-    return 2;
-  }
-
-  radray::shader::RadRayDxcAbiInfo abi{};
+  std::unique_ptr<IRadRayDxcCompiler, Release> compiler(raw);
+  RadRayDxcAbiInfo abi{};
   if (FAILED(compiler->GetAbiInfo(&abi)) ||
-      abi.AbiVersion != radray::shader::kRadRayDxcAbiVersion ||
-      abi.MetadataSchemaVersion != radray::shader::kRadRayDxcMetadataSchemaVersion) {
+      abi.AbiVersion != kRadRayDxcAbiVersion ||
+      abi.MetadataSchemaVersion != kRadRayDxcMetadataSchemaVersion) {
     std::fprintf(stderr, "RadRay DXC ABI or metadata schema mismatch\n");
-    compiler->Release();
     return 2;
   }
-  std::printf("abi=%u metadataSchema=%u\n", abi.AbiVersion, abi.MetadataSchemaVersion);
-
-  if (argc == 3 && (std::strcmp(argv[2], "--import-compute") == 0 || std::strcmp(argv[2], "--import-pixel") == 0)) {
-    std::vector<uint8_t> request;
-    AppendU32(request, radray::shader::kRadRayDxcSpirvImportWireMagic);
-    AppendU16(request, radray::shader::kRadRayDxcSpirvImportWireSchemaVersion);
-    AppendU8(request, 1);
-    AppendU8(request, 0);
-    AppendU32(request, 0);
-    AppendU8(request, std::strcmp(argv[2], "--import-pixel") == 0 ? 1 : 2);
-    AppendBlob(request, "");
-    AppendBlob(request, source);
-    IRadRayDxcResult *result = nullptr;
-    const HRESULT hr = compiler->ImportSpirv(
-        {request.data(), static_cast<uint32_t>(request.size())}, &result);
-    compiler->Release();
-    if (FAILED(hr) || !result) return 2;
-    PrintDiagnostics(result);
+  if (!o.json)
+    std::printf("abi=%u metadataSchema=%u\n", abi.AbiVersion,
+                abi.MetadataSchemaVersion);
+  // Include source siblings without embedding absolute machine paths in the
+  // logical source identity or the contract.
+  const auto slash = o.paths.front().find_last_of("/\\");
+  const auto directory = slash == string::npos
+                             ? string(".")
+                             : o.paths.front().substr(0, slash + 1);
+  o.includePaths.insert(o.includePaths.begin(), directory);
+  vector<RadRayDxcBlobView> paths;
+  for (const auto &p : o.includePaths)
+    paths.push_back(
+        {reinterpret_cast<const uint8_t *>(p.data()), uint32_t(p.size())});
+  const RadRayDxcIncludePathListView includes{paths.data(),
+                                              uint32_t(paths.size())};
+  if (!o.import) {
+    IRadRayDxcResult *r = nullptr;
+    const auto bytes = o.source.Discovery();
+    if (FAILED(compiler->DiscoverSourceContract(View(bytes), includes, &r)) ||
+        !r)
+      return 2;
+    Result discovery(r);
     RadRayDxcCompileStatus status{};
-    RadRayDxcLaneView lane{};
-    const bool ok = SUCCEEDED(result->GetStatus(&status)) &&
-        status == RadRayDxcCompileStatus::Success &&
-        SUCCEEDED(result->GetTargetLane(RadRayDxcTarget::SPIRV, &lane)) &&
-        lane.Bytecode.Size == source.size() &&
-        !std::memcmp(lane.Bytecode.Data, source.data(), source.size());
-    if (ok) PrintLane("SPIRV", lane);
-    result->Release();
-    return ok ? 0 : 1;
+    if (FAILED(r->GetStatus(&status)))
+      return 2;
+    if (!o.json)
+      std::printf("discovery status=%u\n", uint32_t(status));
+    if (status != RadRayDxcCompileStatus::Success)
+      return Report(r, o, false);
+    RadRayDxcBlobView contract{};
+    RadRaySourceContract decoded;
+    if (FAILED(r->GetContractBlob(&contract)) || !decoded.Open(contract))
+      return 2;
+    if (o.discoverOnly) {
+      IRadRayDxcResult *again = nullptr;
+      if (FAILED(compiler->DiscoverSourceContract(View(bytes), includes,
+                                                  &again)) ||
+          !again)
+        return 2;
+      Result repeat(again);
+      RadRayDxcBlobView other{};
+      const bool same = SUCCEEDED(again->GetContractBlob(&other)) &&
+                        contract.Size == other.Size &&
+                        !std::memcmp(contract.Data, other.Data, contract.Size);
+      return Report(r, o, same);
+    }
+    o.source.ExpectedContract = decoded.Hash;
   }
-
-  const std::string sourceName = "probe.hlsl";
-  const uint8_t targets =
-      argc >= 4 ? static_cast<uint8_t>(std::atoi(argv[3])) : uint8_t{3};
-  std::vector<uint8_t> discovery;
-  AppendU32(discovery, radray::shader::kRadRayDxcDiscoveryWireMagic);
-  AppendU16(discovery, radray::shader::kRadRayDxcDiscoveryWireSchemaVersion);
-  AppendBlob(discovery, sourceName);
-  AppendBlob(discovery, source);
-  AppendU8(discovery, targets);
-  AppendU32(discovery, shaderModel);
-  AppendU8(discovery, 1); // optimize
-  AppendU8(discovery, 0); // debug info
-  AppendU8(discovery, 0); // all resources bound
-  AppendU8(discovery, 1); // warnings are errors
-  AppendU32(discovery, 0);
-  AppendU32(discovery, 2021);
-  AppendU32(discovery, 0);
-  AppendU32(discovery, 0); // no defines
-
-  RadRayDxcIncludePathListView includePaths{};
-  IRadRayDxcResult *discovered = nullptr;
-  RadRayDxcBlobView discoveryView{discovery.data(),
-                                  static_cast<uint32_t>(discovery.size())};
-  if (FAILED(compiler->DiscoverSourceContract(discoveryView, includePaths,
-                                              &discovered))) {
-    std::printf("discovery call failed\n");
-    return 2;
-  }
+  const auto bytes = o.import ? o.spirv.Import() : o.source.Compile();
+  const auto run = [&]() {
+    IRadRayDxcResult *r = nullptr;
+    HRESULT hr = o.import ? compiler->ImportSpirv(View(bytes), &r)
+                          : compiler->CompileVariant(View(bytes), includes, &r);
+    return Result(SUCCEEDED(hr) ? r : nullptr);
+  };
+  Result result = run();
   RadRayDxcCompileStatus status{};
-  discovered->GetStatus(&status);
-  std::printf("discovery status=%u\n", static_cast<uint32_t>(status));
-  PrintDiagnostics(discovered);
-  RadRayDxcBlobView contract{};
-  if (FAILED(discovered->GetContractBlob(&contract)) || contract.Size < 16) {
-    std::printf("discovery returned no contract\n");
-    return 1;
-  }
-  // The contract hash is the trailing 16 bytes of the contract blob.
-  std::vector<uint8_t> contractHash(contract.Data + contract.Size - 16,
-                                    contract.Data + contract.Size);
-
-  std::vector<uint8_t> compile;
-  AppendU32(compile, radray::shader::kRadRayDxcShaderWireMagic);
-  AppendU16(compile, radray::shader::kRadRayDxcShaderWireSchemaVersion);
-  AppendBlob(compile, sourceName);
-  AppendBlob(compile, source);
-  AppendU8(compile, targets);
-  AppendU32(compile, shaderModel);
-  AppendU8(compile, 1);
-  AppendU8(compile, 0);
-  AppendU8(compile, 0);
-  AppendU8(compile, 1);
-  AppendU32(compile, 0);
-  AppendU32(compile, 2021);
-  AppendU32(compile, 0);
-  compile.insert(compile.end(), contractHash.begin(), contractHash.end());
-  AppendU32(compile, 0); // no defines
-  AppendU32(compile, 0); // no keyword assignments
-
-  IRadRayDxcResult *compiled = nullptr;
-  RadRayDxcBlobView compileView{compile.data(),
-                                static_cast<uint32_t>(compile.size())};
-  if (FAILED(compiler->CompileVariant(compileView, includePaths, &compiled))) {
-    std::printf("compile call failed\n");
+  if (!result || FAILED(result->GetStatus(&status)))
     return 2;
-  }
-  compiled->GetStatus(&status);
-  std::printf("compile status=%u\n", static_cast<uint32_t>(status));
-  PrintDiagnostics(compiled);
+  if (!o.json)
+    std::printf("%s status=%u\n", o.import ? "import" : "compile",
+                uint32_t(status));
   if (status != RadRayDxcCompileStatus::Success)
-    return 1;
-  IRadRayDxcResult *recompiled = nullptr;
-  if (FAILED(
-          compiler->CompileVariant(compileView, includePaths, &recompiled))) {
-    std::printf("repeat compile call failed\n");
-    return 2;
-  }
-  RadRayDxcCompileStatus repeatedStatus{};
-  recompiled->GetStatus(&repeatedStatus);
-  const bool deterministic =
-      repeatedStatus == RadRayDxcCompileStatus::Success &&
-      SameLaneMetadata(compiled, recompiled, RadRayDxcTarget::DXIL) &&
-      SameLaneMetadata(compiled, recompiled, RadRayDxcTarget::SPIRV);
-  std::printf("metadata deterministic=%s\n", deterministic ? "yes" : "no");
-  if (!deterministic)
-    return 1;
-
-  RadRayDxcLaneView lane{};
-  if (SUCCEEDED(compiled->GetTargetLane(RadRayDxcTarget::DXIL, &lane)))
-    PrintLane("DXIL", lane);
-  if (SUCCEEDED(compiled->GetTargetLane(RadRayDxcTarget::SPIRV, &lane)))
-    PrintLane("SPIRV", lane);
-  return 0;
+    return Report(result.get(), o, false);
+  Result repeat = run();
+  bool deterministic =
+      repeat && SUCCEEDED(repeat->GetStatus(&status)) &&
+      status == RadRayDxcCompileStatus::Success &&
+      SameLaneMetadata(result.get(), repeat.get(), RadRayDxcTarget::DXIL) &&
+      SameLaneMetadata(result.get(), repeat.get(), RadRayDxcTarget::SPIRV);
+  return Report(result.get(), o, deterministic);
 }

@@ -1,171 +1,105 @@
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 #pragma once
 
-#include <cstdint>
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include "dxc/radray_metadata.h"
+#include "dxc/radray_metadata_internal.h"
 #include <map>
+#include <functional>
 #include <string>
 #include <utility>
 #include <vector>
 
+namespace llvm {
+class Type;
+}
+namespace hlsl {
+class DxilModule;
+class DxilFieldAnnotation;
+class CompType;
+namespace DXIL {
+enum class ResourceClass;
+}
+} // namespace hlsl
 namespace radray_dxc {
 using std::string;
 using std::vector;
+namespace wire = radray::shader::metadata;
+using ShaderStage = wire::Stage;
+using MetadataBindingKind = wire::BindingKind;
+using MetadataBindingPlacement = wire::Placement;
+using MetadataPolicyKind = wire::ParameterKind;
+using wire::NotApplicable;
+using wire::Unknown;
 
-constexpr uint32_t kMetadataScalarNone = 0;
-constexpr uint32_t kMetadataScalarFloat = 1;
-constexpr uint32_t kMetadataScalarSint = 2;
-constexpr uint32_t kMetadataScalarUint = 3;
-constexpr uint32_t kMetadataScalarBool = 4;
-constexpr uint32_t kMetadataTypeFlagRowMajor = 0x1u;
+constexpr uint32_t kMetadataScalarNone = uint32_t(wire::Scalar::Unknown);
+constexpr uint32_t kMetadataScalarFloat = uint32_t(wire::Scalar::Float);
+constexpr uint32_t kMetadataScalarSint = uint32_t(wire::Scalar::Sint);
+constexpr uint32_t kMetadataScalarUint = uint32_t(wire::Scalar::Uint);
+constexpr uint32_t kMetadataScalarBool = uint32_t(wire::Scalar::Bool);
+constexpr uint32_t kMetadataTypeFlagRowMajor = wire::RowMajor;
 struct Hash128 {
   uint8_t Bytes[16]{};
 };
 
-enum class ShaderStage : uint8_t { Vertex = 0, Pixel = 1, Compute = 2 };
-constexpr uint32_t kMetadataNoParent = 0xffffffffu;
-constexpr uint32_t kMetadataNoType = 0xffffffffu;
+using MetadataRootConstantFact = MetadataPushFact;
+using MetadataPolicyParameter = MetadataParameterFact;
 
-// Logical resource kind. Derived from the HLSL declaration type in the AST, so
-// both lanes publish the same kind for the same declaration by construction; a
-// lane's lowered form is only used to cross-check this value.
-enum class MetadataBindingKind : uint32_t {
-  Unknown = 0,
-  CBuffer = 1,
-  TypedBuffer = 2,
-  RWTypedBuffer = 3,
-  StructuredBuffer = 4,
-  RWStructuredBuffer = 5,
-  RawBuffer = 6,
-  RWRawBuffer = 7,
-  Texture = 8,
-  RWTexture = 9,
-  Sampler = 10,
-  InputAttachment = 11,
-};
+// References are module-local until the encoder joins the tables.
+struct MetadataFacts : MetadataTables {
+  MetadataFacts() { Modules.resize(1); }
+  MetadataModuleFact &Module() { return Modules.front(); }
 
-// Where the RootSignature policy places a declaration. Table is also the value
-// published when the source declares no policy at all.
-enum class MetadataBindingPlacement : uint32_t {
-  Table = 0,
-  RootDescriptor = 1,
-  StaticSampler = 2,
-};
-
-constexpr uint32_t kMetadataNoSampler = 0xffffffffu;
-
-struct MetadataBindingFact {
-  string Name;
-  uint32_t Group{0};
-  uint32_t Binding{0};
-  uint32_t RegisterClass{0};
-  uint32_t Type{0};
-  uint32_t Count{1};
-  uint32_t StageMask{0};
-  uint32_t Flags{0};
-  uint32_t Placement{static_cast<uint32_t>(MetadataBindingPlacement::Table)};
-  // Index into MetadataFacts::Samplers. Only the SPIR-V lane fills it: a D3
-  // static sampler stays inside the serialized RootSignature carrier.
-  uint32_t SamplerIndex{kMetadataNoSampler};
-  // Lane-local root struct that owns this declaration's CPU payload.
-  uint32_t TypeIndex{kMetadataNoType};
-  // The declaration's D3 register, recorded on both lanes. It is not published
-  // on the wire; it exists so the cross-stage merge can reject a declaration
-  // whose register depends on the stage, which would make one name describe
-  // different resources on the two targets.
-  bool HasDeclarationRegister{false};
-  uint32_t DeclarationRegisterSpace{0};
-  uint32_t DeclarationRegisterNumber{0};
-  uint32_t BufferByteSize{0};
-  uint32_t InputAttachmentIndex{0}, InputScalarKind{0};
-  bool MultisampledInput{false};
-};
-
-// Immutable sampler state in Vulkan semantics. The numeric values mirror the
-// Vulkan enums so the consumer needs no translation table; the D3 static
-// sampler state is translated here because the policy mapping is compiler
-// owned.
-struct MetadataSamplerFact {
-  uint32_t MagFilter{0};
-  uint32_t MinFilter{0};
-  uint32_t MipmapMode{0};
-  uint32_t AddressModeU{0};
-  uint32_t AddressModeV{0};
-  uint32_t AddressModeW{0};
-  float MipLodBias{0.0f};
-  uint32_t AnisotropyEnable{0};
-  float MaxAnisotropy{0.0f};
-  uint32_t CompareEnable{0};
-  uint32_t CompareOp{0};
-  float MinLod{0.0f};
-  float MaxLod{0.0f};
-  uint32_t BorderColor{0};
-  uint32_t ReductionMode{0};
-  uint32_t Flags{0};
-};
-
-struct MetadataTypeFact {
-  string Name;
-  uint32_t ParentIndex{kMetadataNoParent};
-  uint32_t Kind{0};
-  uint32_t ElementCount{1};
-  uint32_t Offset{0};
-  uint32_t Size{0};
-  uint32_t Stride{0};
-  uint32_t Flags{0};
-  uint32_t TypeIndex{kMetadataNoType};
-  string UnderlyingType;
-  uint32_t ScalarKind{kMetadataScalarNone};
-  uint32_t RowCount{1};
-  uint32_t ColumnCount{1};
-  uint32_t ElementKind{0};
-  uint32_t ElementSize{0};
-  uint32_t MatrixStride{0};
-};
-
-struct MetadataRootConstantFact {
-  // Canonical declaration name. Push handles are built from it, so it is part
-  // of the wire payload rather than a compiler-internal label.
-  string Name;
-  uint32_t RegisterSpace{0};
-  uint32_t Register{0};
-  uint32_t Offset{0};
-  uint32_t Size{0};
-  uint32_t StageMask{0};
-  uint32_t Flags{0};
-  // Lane-local root struct for the payload, or no type for policy-only facts.
-  uint32_t TypeIndex{kMetadataNoType};
-};
-
-struct MetadataVertexInputFact {
-  string Semantic;
-  uint32_t SemanticIndex{0};
-  uint32_t Location{0};
-  uint32_t ComponentType{0};
-  uint32_t ComponentCount{0};
-  uint32_t Flags{0};
-};
-
-struct MetadataFacts {
-  vector<MetadataBindingFact> Bindings;
-  vector<MetadataTypeFact> Types;
-  vector<MetadataRootConstantFact> RootConstants;
-  vector<MetadataVertexInputFact> VertexInputs;
-  // Immutable sampler states, in RootSignature static sampler order. SPIR-V
-  // only: the DXIL lane keeps the serialized carrier as its single authority.
-  vector<MetadataSamplerFact> Samplers;
   vector<uint8_t> SerializedRootSignature;
   Hash128 RootSignatureHash{};
   bool HasRootSignature{false};
 };
 
+struct StageOutput {
+  vector<uint8_t> Bytecode;
+  vector<uint8_t> RootSignature;
+  MetadataFacts Facts;
+};
+
+struct Diagnostic {
+  uint32_t Code;
+  string Message;
+};
+
+inline constexpr uint64_t kMetadataToolchainIdentity = 0x00000000010a021bull;
+void AppendU32(vector<uint8_t> &output, uint32_t value);
+void AppendString(vector<uint8_t> &output, std::string_view value);
+void AppendBytes(vector<uint8_t> &output, const vector<uint8_t> &bytes);
 uint32_t MetadataStageBitFor(ShaderStage stage) noexcept;
-MetadataBindingFact *AddMetadataBinding(MetadataFacts &facts, string name,
-                                        uint32_t group, uint32_t binding,
-                                        MetadataBindingKind kind,
-                                        uint32_t count, ShaderStage stage,
-                                        uint32_t flags = 0);
 using VertexSemantics = std::map<uint32_t, std::pair<string, uint32_t>>;
 
-bool ImportSpirvStage(const vector<uint8_t> &bytes, ShaderStage stage,
-                      string &entry, const VertexSemantics &semantics,
-                      MetadataFacts &facts, string &error);
+uint32_t ScalarKindFromCompType(const hlsl::CompType &compType) noexcept;
+uint32_t DxilRegisterClass(hlsl::DXIL::ResourceClass resourceClass) noexcept;
+using DxilTypeIndex =
+    std::function<uint32_t(llvm::Type *, const hlsl::DxilFieldAnnotation *)>;
+void CollectDxilEntries(hlsl::DxilModule &dxil, MetadataFacts &facts,
+                        const DxilTypeIndex &typeIndex);
+bool FinishDxil(StageOutput &out, bool library,
+                vector<Diagnostic> &diagnostics);
+struct SpirvBitField {
+  string Name;
+  uint32_t Offset;
+  uint32_t Width;
+};
+using SpirvBitFields =
+    std::map<std::pair<string, uint32_t>, vector<SpirvBitField>>;
+bool ReflectSpirv(const vector<uint8_t> &bytes, ShaderStage stage,
+                  const string &entry, const VertexSemantics &semantics,
+                  uint32_t environment, MetadataFacts &facts, string &error,
+                  const SpirvBitFields &bitFields = {});
+bool operator==(const Hash128 &lhs, const Hash128 &rhs) noexcept;
+Hash128 Digest(const vector<uint8_t> &bytes, uint64_t salt) noexcept;
+bool BuildMetadata(const Hash128 &contract, uint32_t target, uint32_t flags,
+                   vector<StageOutput> &modules,
+                   vector<Diagnostic> &diagnostics, vector<uint8_t> &metadata);
+bool CheckLayouts(const vector<StageOutput> &left,
+                  const vector<StageOutput> &right, bool crossTarget, bool full,
+                  vector<Diagnostic> &diagnostics);
 } // namespace radray_dxc

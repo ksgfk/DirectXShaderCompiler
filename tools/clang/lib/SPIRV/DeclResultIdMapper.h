@@ -20,6 +20,7 @@
 #include "clang/SPIRV/SpirvBuilder.h"
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/Optional.h"
 #include "llvm/ADT/SmallVector.h"
 
@@ -701,8 +702,9 @@ private:
   void decorateResourceHeapsBindings(BindingSet &bindingSet);
 
   /// \brief Returns a map that divides all of the shader stage variables into
-  /// separate vectors for each entry point.
-  llvm::DenseMap<const SpirvFunction *, SmallVector<StageVar, 8>>
+  /// separate vectors for each entry point. Preserve first appearance so
+  /// OpDecorate order never depends on function pointer addresses.
+  llvm::MapVector<const SpirvFunction *, SmallVector<StageVar, 8>>
   getStageVarsPerFunction();
 
   /// \brief Decorates all stage variables in `functionStageVars` with proper

@@ -1,0 +1,1 @@
+# RUN: "%python" "%S/Inputs/check_tablegen.py" "%radray_tblgen"

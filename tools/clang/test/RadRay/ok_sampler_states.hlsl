@@ -1,12 +1,12 @@
 // RUN: %radray_probe %s 60 3 | FileCheck %s --check-prefix=CHECK
 
-// CHECK-DAG: toolchain=0x00000000010a021a
-// CHECK-DAG: toolchain=0x00000000010a021a
-// CHECK-DAG: Shadow group=0 binding=0 kind=Sampler count=1 stages=0x2 placement=StaticSampler sampler=-1 flags=0x0 payload=none
-// CHECK-DAG: Shadow group=0 binding=1 kind=Sampler count=1 stages=0x2 placement=Table sampler=0 flags=0x0 payload=none
-// CHECK-DAG: MinPoint group=0 binding=1 kind=Sampler count=1 stages=0x2 placement=StaticSampler sampler=-1 flags=0x0 payload=none
-// CHECK-DAG: MinPoint group=0 binding=2 kind=Sampler count=1 stages=0x2 placement=Table sampler=1 flags=0x0 payload=none
-// CHECK-DAG: samplers (2):
+// CHECK-DAG: toolchain=0x00000000010a021b
+// CHECK-DAG: toolchain=0x00000000010a021b
+// CHECK-DAG: Shadow group=0 binding=0 kind=Sampler count=1 stages=0x2 placement=StaticSampler sampler=2 flags=0x0 payload=none
+// CHECK-DAG: Shadow group=0 binding=1 kind=Sampler count=1 stages=0x2 placement=Table sampler=2 flags=0x0 payload=none
+// CHECK-DAG: MinPoint group=0 binding=1 kind=Sampler count=1 stages=0x2 placement=StaticSampler sampler=3 flags=0x0 payload=none
+// CHECK-DAG: MinPoint group=0 binding=2 kind=Sampler count=1 stages=0x2 placement=Table sampler=3 flags=0x0 payload=none
+// CHECK-DAG: samplers (4):
 // CHECK-DAG: mag=1 min=1 mip=1 addr=1/4/3 bias=1.5 aniso=1/8.0 cmp=1/4 lod=0.0..1000.0 border=2 reduction=0 flags=0x0
 // CHECK-DAG: mag=0 min=0 mip=0 addr=0/0/0 bias=0.0 aniso=0/1.0 cmp=0/3 lod=0.0..1000.0 border=4 reduction=1 flags=0x0
 

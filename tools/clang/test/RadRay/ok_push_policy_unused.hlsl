@@ -2,8 +2,8 @@
 
 // CHECK: metadata deterministic=yes
 // CHECK: DXIL lane
-// CHECK: root constants (1):
-// CHECK: Push space=0 register=0 offset=0 size=16 stages=0x3 flags=0x0 payload=none
+// CHECK: root constants (0):
+// CHECK: Parameters[0] Kind=2 RegisterClass=0 RegisterSpace=0 BaseRegister=0
 // CHECK: SPIRV lane
 // CHECK: root constants (0):
 

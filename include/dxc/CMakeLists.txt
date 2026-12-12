@@ -20,10 +20,23 @@ add_subdirectory(DxilContainer)
 add_subdirectory(Support)
 add_subdirectory(Tracing)
 
+set(LLVM_TARGET_DEFINITIONS RadRayMetadata.td)
+tablegen(RADRAY radray_records.h -gen-radray-records)
+tablegen(RADRAY radray_visitors.h -gen-radray-visitors)
+tablegen(RADRAY radray_metadata_internal.h -gen-radray-internal)
+tablegen(RADRAY RadRayRecords.md -gen-radray-doc)
+add_public_tablegen_target(RadRayMetadataGen)
+install(FILES ${CMAKE_CURRENT_BINARY_DIR}/RadRayRecords.md
+    DESTINATION share/doc/RadRayDXC COMPONENT dxc-headers)
+
 set(DXC_PUBLIC_HEADERS
     ${CMAKE_CURRENT_BINARY_DIR}/config.h
     ${CMAKE_CURRENT_SOURCE_DIR}/dxcapi.h
     ${CMAKE_CURRENT_SOURCE_DIR}/dxcapi_radrayext.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/radray_requests.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/radray_metadata.h
+    ${CMAKE_CURRENT_BINARY_DIR}/radray_records.h
+    ${CMAKE_CURRENT_BINARY_DIR}/radray_visitors.h
     ${CMAKE_CURRENT_SOURCE_DIR}/dxcerrors.h
     ${CMAKE_CURRENT_SOURCE_DIR}/dxcisense.h)
 
@@ -31,9 +44,8 @@ if (NOT WIN32)
   set(DXC_PLATFORM_PUBLIC_HEADERS ${CMAKE_CURRENT_SOURCE_DIR}/WinAdapter.h)
 endif()
 
-# This target just needs to exist for the distribution build, it doesn't need to
-# actually build anything since the headers are static.
 add_custom_target(dxc-headers)
+add_dependencies(dxc-headers RadRayMetadataGen)
 
 install(FILES 
     ${DXC_PUBLIC_HEADERS}

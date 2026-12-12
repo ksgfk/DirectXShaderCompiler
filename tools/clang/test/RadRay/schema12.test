@@ -1,0 +1,3 @@
+# RUN: "%python" "%S/Inputs/check_schema12.py" "%dxc" "%radray_probe" > "%t"
+# RUN: FileCheck "%s" --input-file="%t"
+# CHECK: Passed schema 12 reflection and import checks
