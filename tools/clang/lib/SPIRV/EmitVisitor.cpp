@@ -2269,10 +2269,10 @@ uint32_t EmitTypeHandler::getOrCreateConstantString(SpirvConstantString *inst) {
   const StringRef str = inst->getString();
   const bool isSpecConst = inst->isSpecConstant();
 
-  if (!isSpecConst &&
-      emittedConstantStrings.find(str) != emittedConstantStrings.end()) {
+  if (auto it = emittedConstantStrings.find(str);
+      !isSpecConst && it != emittedConstantStrings.end()) {
     // Already emitted this constant value. Reuse.
-    inst->setResultId(emittedConstantStrings[str]->getResultId());
+    inst->setResultId(it->second);
   } else if (isSpecConst && emittedSpecConstantInstructions.find(inst) !=
                                 emittedSpecConstantInstructions.end()) {
     // We've already emitted this SpecConstant. Reuse.
@@ -2288,7 +2288,7 @@ uint32_t EmitTypeHandler::getOrCreateConstantString(SpirvConstantString *inst) {
     if (isSpecConst) {
       emittedSpecConstantInstructions.insert(inst);
     } else {
-      emittedConstantStrings[str] = inst;
+      emittedConstantStrings[str] = inst->getResultId();
     }
   }
 
@@ -3054,8 +3054,8 @@ void EmitTypeHandler::emitDecorationsForNodePayloadArrayTypes(
       index = nodeID->getArrayIndex();
     }
 
-    auto *str = new (context) SpirvConstantString(name);
-    uint32_t nodeName = getOrCreateConstantString(str);
+    SpirvConstantString str(name);
+    uint32_t nodeName = getOrCreateConstantString(&str);
     emitDecoration(id, spv::Decoration::PayloadNodeNameAMDX, {nodeName},
                    llvm::None, true);
     if (index) {

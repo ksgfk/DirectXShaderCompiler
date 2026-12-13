@@ -1768,7 +1768,7 @@ AddDxilResourceFact(const hlsl::DxilResourceBase &resource,
   fact->Type = uint32_t(kind);
   fact->StageMask = MetadataStageBitFor(stage);
   fact->Count = count;
-  fact->RegisterClass = registerClass;
+  fact->RegisterKind = registerClass;
   fact->RegisterOrigin = uint32_t(declaration && declaration->HasRegister
                                       ? wire::Origin::Explicit
                                       : wire::Origin::Automatic);
@@ -1920,7 +1920,7 @@ MetadataRootDescriptorClass(hlsl::DxilRootParameterType type) noexcept {
 bool MetadataPolicyCovers(const MetadataPolicyParameter &parameter,
                           uint32_t registerClass, uint32_t registerSpace,
                           uint32_t registerNumber) noexcept {
-  if (parameter.RegisterClass != registerClass ||
+  if (parameter.RegisterKind != registerClass ||
       parameter.RegisterSpace != registerSpace ||
       registerNumber < parameter.BaseRegister)
     return false;
@@ -1931,7 +1931,7 @@ bool MetadataPolicyCovers(const MetadataPolicyParameter &parameter,
 
 bool MetadataPolicyOverlaps(const MetadataPolicyParameter &lhs,
                             const MetadataPolicyParameter &rhs) noexcept {
-  if (lhs.RegisterClass != rhs.RegisterClass ||
+  if (lhs.RegisterKind != rhs.RegisterKind ||
       lhs.RegisterSpace != rhs.RegisterSpace)
     return false;
   const auto last = [](const MetadataPolicyParameter &value) -> uint64_t {
@@ -2032,7 +2032,7 @@ bool RadRayContractCollector::FlattenRootSignaturePolicy(
     }
     MetadataPolicyParameter parameter;
     parameter.Kind = static_cast<uint32_t>(MetadataPolicyKind::Table);
-    parameter.RegisterClass = registerClass;
+    parameter.RegisterKind = registerClass;
     parameter.RegisterSpace = registerSpace;
     parameter.BaseRegister = baseRegister;
     parameter.RegisterCount = numDescriptors;
@@ -2073,7 +2073,7 @@ bool RadRayContractCollector::FlattenRootSignaturePolicy(
         MetadataPolicyParameter constants;
         constants.Kind =
             static_cast<uint32_t>(MetadataPolicyKind::RootConstants);
-        constants.RegisterClass = 0u;
+        constants.RegisterKind = 0u;
         constants.RegisterSpace = parameter.Constants.RegisterSpace;
         constants.BaseRegister = parameter.Constants.ShaderRegister;
         constants.RegisterCount = 1u;
@@ -2096,7 +2096,7 @@ bool RadRayContractCollector::FlattenRootSignaturePolicy(
       MetadataPolicyParameter descriptor;
       descriptor.Kind =
           static_cast<uint32_t>(MetadataPolicyKind::RootDescriptor);
-      descriptor.RegisterClass = registerClass;
+      descriptor.RegisterKind = registerClass;
       descriptor.RegisterSpace = parameter.Descriptor.RegisterSpace;
       descriptor.BaseRegister = parameter.Descriptor.ShaderRegister;
       descriptor.RegisterCount = 1u;
@@ -2116,7 +2116,7 @@ bool RadRayContractCollector::FlattenRootSignaturePolicy(
           MetadataPolicyParameter parameter;
           parameter.Kind =
               static_cast<uint32_t>(MetadataPolicyKind::StaticSampler);
-          parameter.RegisterClass = 3u;
+          parameter.RegisterKind = 3u;
           parameter.RegisterSpace = sampler.RegisterSpace;
           parameter.BaseRegister = sampler.ShaderRegister;
           parameter.RegisterCount = 1u;
@@ -2165,8 +2165,8 @@ void ApplySourceInfo(MetadataBindingFact &b, const MetadataDeclarationFact &d) {
   b.Access |= d.Access;
   b.KnownAccess |=
       wire::GloballyCoherent | wire::ReorderCoherent | wire::RasterizerOrdered;
-  if (b.RegisterClass == Unknown)
-    b.RegisterClass =
+  if (b.RegisterKind == Unknown)
+    b.RegisterKind =
         MetadataRegisterNamespace(static_cast<MetadataBindingKind>(b.Type));
   if (d.HasRegister) {
     b.HasDeclarationRegister = 1;
@@ -2300,7 +2300,7 @@ bool ResolveRootParameters(MetadataFacts &facts, bool dxil, bool full,
     auto &b = facts.Bindings[use.BindingIndex];
     const uint32_t space = dxil ? b.Group : b.DeclarationRegisterSpace;
     const uint32_t reg = dxil ? b.Binding : b.DeclarationRegisterNumber;
-    use.ParameterIndex = find(b.RegisterClass, space, reg);
+    use.ParameterIndex = find(b.RegisterKind, space, reg);
     uint32_t placement = uint32_t(MetadataBindingPlacement::Table);
     if (use.ParameterIndex == Unknown) {
       if (dxil && entry.RootIndex != Unknown)
@@ -2388,7 +2388,7 @@ bool ResolveRootParameters(MetadataFacts &facts, bool dxil, bool full,
       for (const auto &a : facts.Aliases)
         if (a.BindingIndex == use.BindingIndex &&
             a.Type == uint32_t(MetadataBindingKind::Sampler)) {
-          const auto id = find(a.RegisterClass, a.RegisterSpace, a.Register);
+          const auto id = find(a.RegisterKind, a.RegisterSpace, a.Register);
           if (id != Unknown && (facts.Parameters[id].StageMask & bit))
             use.SamplerIndex = facts.Parameters[id].SamplerIndex;
         }

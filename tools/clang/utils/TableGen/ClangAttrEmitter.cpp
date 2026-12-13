@@ -991,6 +991,11 @@ namespace {
     VariadicStringArgument(const Record &Arg, StringRef Attr)
       : VariadicArgument(Arg, Attr, "std::string")
     {}
+    void writeCtorBody(raw_ostream &OS) const override {
+      OS << "    registerStringArgCleanup(Ctx, " << getLowerName()
+         << "_begin(), " << getLowerName() << "_size());\n";
+      VariadicArgument::writeCtorBody(OS);
+    }
     void writeValueImpl(raw_ostream &OS) const override {
       OS << "    OS << \"\\\"\" << Val << \"\\\"\";\n";
     }

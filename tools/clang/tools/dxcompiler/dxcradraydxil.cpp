@@ -332,7 +332,7 @@ class EntryUses {
       const uint32_t cls = DxilRegisterClass(
           hlsl::DXIL::ResourceClass(h.get_resourceClass_val()));
       for (auto &b : facts.Bindings)
-        if (b.RegisterClass == cls &&
+        if (b.RegisterKind == cls &&
             b.NativeId == uint32_t(h.get_rangeId_val())) {
           b.KnownAccess |= wire::NonUniform;
           if (h.get_nonUniformIndex_val())
@@ -349,7 +349,7 @@ class EntryUses {
       const auto cls =
           DxilRegisterClass(hlsl::DXIL::ResourceClass(key.resourceClass));
       for (auto &b : facts.Bindings)
-        if (b.RegisterClass == cls && b.Group == key.spaceID &&
+        if (b.RegisterKind == cls && b.Group == key.spaceID &&
             b.Binding == key.rangeLowerBound) {
           b.KnownAccess |= wire::NonUniform;
           if (h.get_nonUniformIndex_val())
@@ -912,7 +912,7 @@ bool Library(const hlsl::DxilPartHeader *part, MetadataFacts &facts) {
       const uint32_t cls = DxilRegisterClass(res.getClass());
       for (uint32_t j = 0; j < facts.Bindings.size(); ++j) {
         auto &b = facts.Bindings[j];
-        if (b.RegisterClass != cls || res.getID() != b.NativeId)
+        if (b.RegisterKind != cls || res.getID() != b.NativeId)
           continue;
         b.StageMask |= wire::StageBit(static_cast<ShaderStage>(e.Stage));
         facts.Uses.push_back({index, j});

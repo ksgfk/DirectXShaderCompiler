@@ -90,6 +90,9 @@ SpirvContext::~SpirvContext() {
     for (auto &scPtrTypePair : pair.second)
       scPtrTypePair.second->~SpirvPointerType();
 
+  for (auto &pair : untypedPointerKHRTypes)
+    pair.second->~UntypedPointerKHRType();
+
   for (auto *hybridPtrType : hybridPointerTypes)
     hybridPtrType->~HybridPointerType();
 

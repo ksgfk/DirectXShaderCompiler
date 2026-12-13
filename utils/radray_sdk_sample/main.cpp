@@ -1,5 +1,7 @@
 // A self-contained SDK client. Build with the installed RadRayDXC CMake
 // package.
+// Exercise records included before the COM headers pull in windows.h.
+#include <dxc/radray_records.h>
 #include <dxc/radray_requests.h>
 #include <cstdio>
 #include <memory>
@@ -79,6 +81,8 @@ int main() {
         !reader.Get(0, entry) || !reader.Get(entry.ModuleIndex, module) ||
         !reader.Get(0, binding) || reader.String(entry.Name) != "CSMain" ||
         entry.ThreadsX != 8 || entry.ThreadsY != 4 ||
+        (target == RadRayDxcTarget::DXIL &&
+         binding.RegisterKind != uint32_t(md::RegisterKind::UAV)) ||
         binding.Binding != (target == RadRayDxcTarget::DXIL ? 0u : 2u))
       return 7;
     const auto code = reader.Bytecode(module);

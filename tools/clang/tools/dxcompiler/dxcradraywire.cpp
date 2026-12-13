@@ -96,7 +96,7 @@ void AppendInterface(vector<uint8_t> &bytes, MetadataFacts &facts) {
     AppendString(bytes, b.Name);
     words({b.Group,
            b.Binding,
-           b.RegisterClass,
+           b.RegisterKind,
            b.Type,
            b.Count,
            b.StageMask,
@@ -350,12 +350,12 @@ bool CheckLayouts(const vector<StageOutput> &left,
           if (x.Name.empty() || x.Name != y.Name)
             continue;
           if (!crossTarget &&
-              std::tie(x.Group, x.Binding, x.RegisterClass, x.Type, x.Count,
+              std::tie(x.Group, x.Binding, x.RegisterKind, x.Type, x.Count,
                        x.Placement, x.SamplerIndex, x.InputAttachmentIndex,
                        x.InputScalarKind, x.MultisampledInput, x.BufferByteSize,
                        x.DeclarationRegisterSpace,
                        x.DeclarationRegisterNumber) !=
-                  std::tie(y.Group, y.Binding, y.RegisterClass, y.Type, y.Count,
+                  std::tie(y.Group, y.Binding, y.RegisterKind, y.Type, y.Count,
                            y.Placement, y.SamplerIndex, y.InputAttachmentIndex,
                            y.InputScalarKind, y.MultisampledInput,
                            y.BufferByteSize, y.DeclarationRegisterSpace,

@@ -30,6 +30,7 @@
 #include "llvm/Support/raw_ostream.h"
 #include <algorithm>
 #include <cassert>
+#include <string>
 
 namespace clang {
   class ASTContext;
@@ -75,6 +76,10 @@ public:
   }
 
 protected:
+  // The AST arena reclaims the array storage without running destructors.
+  static void registerStringArgCleanup(ASTContext &Ctx, std::string *Args,
+                                       unsigned Count);
+
   Attr(attr::Kind AK, SourceRange R, unsigned SpellingListIndex,
        bool IsLateParsed, bool DuplicatesAllowed)
     : Range(R), AttrKind(AK), SpellingListIndex(SpellingListIndex),

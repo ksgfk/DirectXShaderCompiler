@@ -229,6 +229,13 @@ DebugTypeVisitor::lowerToDebugTypeComposite(const SpirvType *type) {
   const auto *decl = spvContext.getStructDeclForSpirvType(type);
   assert(decl != nullptr && "Lowering DebugTypeComposite needs DeclContext");
 
+  // Replacing the members of a cached composite would orphan the first set
+  // before moveDebugTypesToModule() transfers ownership to the module.
+  if (isa<StructType>(type) && !isa<ClassTemplateSpecializationDecl>(decl)) {
+    if (auto *cached = spvContext.getDebugType(type))
+      return cached;
+  }
+
   uint32_t tag = 1u;
   if (const auto *recordDecl = dyn_cast<RecordDecl>(decl)) {
     if (recordDecl->isStruct())

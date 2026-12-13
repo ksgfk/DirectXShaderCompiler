@@ -15286,10 +15286,7 @@ void hlsl::HandleDeclAttributeForHLSL(Sema &S, Decl *D, const AttributeList &A,
     for (unsigned i = 1; i < A.getNumArgs(); ++i) {
       args.push_back(ValidateAttributeStringArg(S, A, nullptr, i));
     }
-    // Note that `llvm::SmallVector<std::string, 2> args` will be destroyed
-    // at the end of this function. However, VKDecorateExtAttr() constructor
-    // allocate a new integer array internally for args. It does not create
-    // a dangling pointer.
+    // VKDecorateStringExtAttr copies the strings into ASTContext storage.
     declAttr = ::new (S.Context) VKDecorateStringExtAttr(
         A.getRange(), S.Context, decoration, args.data(), args.size(),
         A.getAttributeSpellingListIndex());

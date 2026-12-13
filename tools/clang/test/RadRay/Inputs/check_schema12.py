@@ -124,11 +124,12 @@ def check_resources(tmp):
     sp, = source("combined", 60, 2)
     assert len(sp["Bindings"]) == 1
     require(sp["Bindings"][0], Type=15, Group=1, Binding=0)
-    assert {(a["BindingIndex"], a["Name"]) for a in sp["Aliases"]} == {(0, "Tex"), (0, "Sam")}
+    assert {(a["BindingIndex"], a["Name"], a["RegisterKind"]) for a in sp["Aliases"]} == {
+        (0, "Tex", 1), (0, "Sam", 3)}
     require(imported("combined", 1)["Bindings"][0], Type=15)
 
     dx, sp = source("counter")
-    require(named(dx, "Results"), Counter=2, CounterIndex=UNKNOWN)
+    require(named(dx, "Results"), RegisterKind=2, Counter=2, CounterIndex=UNKNOWN)
     auto = (DATA / "counter.hlsl").read_text().replace(", vk::counter_binding(7)", "")
     auto_sp, = check(write_shader(tmp, "auto", auto), 60, 2)
     decorated_path = reflected(tmp, "counter", "cs_6_0", "CSMain")
@@ -275,7 +276,7 @@ def check_layouts(tmp):
     for lane in check(TEST / "ok_compute.hlsl", 60, 3):
         assert len(lane["Roots"]) == 1
         assert [r["Kind"] for r in lane["Parameters"]] == [2, 1, 0]
-        require(lane["Parameters"][0], Num32BitValues=1, ParameterIndex=0)
+        require(lane["Parameters"][0], RegisterKind=0, Num32BitValues=1, ParameterIndex=0)
         require(lane["Parameters"][2], RangeIndex=0, RangeOffset=UNKNOWN)
         require(lane["RootConstants"][0], Size=4)
     for lane in check(TEST / "ok_sampler_states.hlsl", 60, 3):

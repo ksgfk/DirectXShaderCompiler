@@ -180,7 +180,9 @@ private:
       emittedConstantInts;
   llvm::DenseMap<std::pair<uint64_t, const SpirvType *>, uint32_t>
       emittedConstantFloats;
-  llvm::DenseMap<StringRef, const SpirvConstantString *> emittedConstantStrings;
+  // Node names can come from temporary instructions. Own the keys and cache
+  // only the emitted IDs.
+  llvm::StringMap<uint32_t> emittedConstantStrings;
   llvm::SmallVector<SpirvConstantComposite *, 8> emittedConstantComposites;
   llvm::SmallVector<SpirvConstantNull *, 8> emittedConstantNulls;
   llvm::SmallVector<SpirvUndef *, 8> emittedUndef;

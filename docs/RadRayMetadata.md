@@ -21,6 +21,10 @@ entry uses its slot.
 - Read `Modules` and `Entries` independently. A stage bit no longer uniquely
   identifies an entry. Resource indices belong to a target lane. Never use
   array order to associate DXIL entries or types with SPIR-V entries or types.
+- To avoid the Win32 `RegisterClass` macro, use `metadata::RegisterKind` and
+  the `RegisterKind` field on `Binding`, `Alias` and `Parameter`. The field
+  name also changes in visitors and probe output. The schema 12 binary
+  layout and register values are unchanged.
 
 | Blob | Magic as u32 | Version | C++17 API in `namespace radray::shader` |
 | --- | --- | --- | --- |
@@ -236,7 +240,7 @@ views when unavailable. `Origin` distinguishes `Unknown`, `Explicit`,
 | --- | --- |
 | `Modules` | Profile, requested shader model when known, version, code slice and features. DXIL version and validator version use major in the high 16 bits. The native shader hash is separate from the SDK digests. SPIR-V exposes the header version, generator, memory model, addressing model, requested validation environment and source language/version when present. |
 | `Entries` | Stage, exported and unmangled names, native execution model or RDAT function index, thread dimensions, waves, group shared bytes, payload and attribute bytes, root and feature flags. RDAT `AllowedStages` uses native DXIL shader-kind bits. |
-| `Bindings` | `Group` and `Binding` are register space and number in DXIL, set and binding in SPIR-V. DXIL additionally needs `RegisterClass`. Use `HasDeclarationRegister` and the origin fields to distinguish authored coordinates from actual assignments. A library resource may still be unallocated. |
+| `Bindings` | `Group` and `Binding` are register space and number in DXIL, set and binding in SPIR-V. DXIL additionally needs `RegisterKind`. Use `HasDeclarationRegister` and the origin fields to distinguish authored coordinates from actual assignments. A library resource may still be unallocated. |
 | `Uses`, `Aliases` | Entry-specific references and HLSL aliases of a physical combined image/sampler slot. A SPIR-V counter occupies its own slot when present. Follow `CounterIndex` and `OwnerIndex` only when known. A DXIL counter does not require a second descriptor. |
 | `Types` | `ParentIndex` attaches a member to a structure. `TypeIndex` refers to a nested definition or pointee. Pointers can introduce cycles. Traverse with a visited set. `Member` is the physical member index. Multiple logical bitfields can share one member. |
 | `Signatures` | Inputs, outputs, patch and primitive data, ray payloads, hit attributes, callable data, shader records, task payloads and workgroup variables. DXIL row, stream and interpolation are native values. SPIR-V location, component, dual-source index and storage class are native values. `BuiltIn` uses DXIL SemanticKind or SPIR-V BuiltIn according to target. |

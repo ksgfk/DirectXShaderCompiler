@@ -89,7 +89,7 @@ def Binding : Table<2, "Bindings", [
   Field<String, "Name">,
   Field<U32, "Group", Unknown>,
   Field<U32, "Binding", Unknown>,
-  Field<U32, "RegisterClass", Unknown>,
+  Field<U32, "RegisterKind", Unknown>,
   Field<U32, "Type">,
   Field<U32, "Count", Init<1>>,
   Field<U32, "StageMask">,
@@ -233,7 +233,7 @@ def Alias : Table<7, "Aliases", [
   Field<BindingRef, "BindingIndex">,
   Field<String, "Name">,
   Field<U32, "Type">,
-  Field<U32, "RegisterClass", Unknown>,
+  Field<U32, "RegisterKind", Unknown>,
   Field<U32, "RegisterSpace", Unknown>,
   Field<U32, "Register", Unknown>,
   Field<ModuleRef, "ModuleIndex">
@@ -299,7 +299,7 @@ def Root : Table<13, "Roots", [
 
 def Parameter : Table<14, "Parameters", [
   Field<U32, "Kind">,
-  Field<U32, "RegisterClass">,
+  Field<U32, "RegisterKind">,
   Field<U32, "RegisterSpace">,
   Field<U32, "BaseRegister">,
   Field<U32, "RegisterCount", Init<1>>,

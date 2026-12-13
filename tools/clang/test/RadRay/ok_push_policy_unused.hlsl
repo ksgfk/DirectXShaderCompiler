@@ -3,7 +3,7 @@
 // CHECK: metadata deterministic=yes
 // CHECK: DXIL lane
 // CHECK: root constants (0):
-// CHECK: Parameters[0] Kind=2 RegisterClass=0 RegisterSpace=0 BaseRegister=0
+// CHECK: Parameters[0] Kind=2 RegisterKind=0 RegisterSpace=0 BaseRegister=0
 // CHECK: SPIRV lane
 // CHECK: root constants (0):
 

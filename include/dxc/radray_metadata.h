@@ -69,7 +69,7 @@ enum class BindingKind : uint32_t {
   RWStorageBuffer
 };
 enum class Placement : uint32_t { Table, RootDescriptor, StaticSampler };
-enum class RegisterClass : uint32_t { CBV, SRV, UAV, Sampler };
+enum class RegisterKind : uint32_t { CBV, SRV, UAV, Sampler };
 enum class Scalar : uint32_t { Unknown, Float, Sint, Uint, Bool };
 enum class TypeKind : uint32_t {
   Unknown,

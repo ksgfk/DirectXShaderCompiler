@@ -18,6 +18,7 @@
 
 #include "llvm/ADT/FoldingSet.h"
 #include "llvm/IR/Attributes.h"
+#include <new>
 #include <string>
 
 namespace llvm {
@@ -156,6 +157,9 @@ class AttributeSetNode : public FoldingSetNode {
 public:
   static AttributeSetNode *get(LLVMContext &C, ArrayRef<Attribute> Attrs);
 
+  // HLSL Change: use unsized delete for the node and its trailing Attributes.
+  void operator delete(void *Ptr) noexcept { ::operator delete(Ptr); }
+
   bool hasAttribute(Attribute::AttrKind Kind) const;
   bool hasAttribute(StringRef Kind) const;
   bool hasAttributes() const { return NumAttrs != 0; }
@@ -225,6 +229,9 @@ public:
     std::copy(Attrs.begin(), Attrs.end(),
               reinterpret_cast<IndexAttrPair *>(this + 1));
   }
+
+  // HLSL Change: use unsized delete for the set and its trailing index pairs.
+  void operator delete(void *Ptr) noexcept { ::operator delete(Ptr); }
 
   /// \brief Get the context that created this AttributeSetImpl.
   LLVMContext &getContext() { return Context; }

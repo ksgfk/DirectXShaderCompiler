@@ -20,6 +20,7 @@
 #include "clang/AST/Type.h"
 #include "llvm/ADT/FoldingSet.h"
 #include <cassert>
+#include <new>
 
 namespace llvm {
   class Type;
@@ -389,6 +390,9 @@ public:
                                 CanQualType resultType,
                                 ArrayRef<CanQualType> argTypes,
                                 RequiredArgs required);
+
+  // HLSL Change: use unsized delete because create() appends ArgInfo entries.
+  void operator delete(void *Ptr) noexcept { ::operator delete(Ptr); }
 
   typedef const ArgInfo *const_arg_iterator;
   typedef ArgInfo *arg_iterator;
